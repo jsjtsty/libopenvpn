@@ -76,7 +76,8 @@ typedef struct ovpn_session ovpn_session;
  * {"name": "CONNECTED", "info": "...", "error": false, "fatal": false}
  *
  * CONNECTED events also carry "connection" (see
- * ovpn_session_connection_info()).
+ * ovpn_session_connection_info()), which includes the proxy's address in
+ * proxy mode.
  *
  * Callbacks run on the session's thread. They must not block for long and
  * must not destroy the session.
@@ -111,7 +112,16 @@ typedef struct ovpn_callbacks {
  *                                      the core asks for external PKI)
  *   "sso_methods": "openurl,webauth,crtext",
  *   "gui_version": "NulOpenConnect 0.1.0",
- *   "peer_info": {"UV_...": "..."}
+ *   "peer_info": {"UV_...": "..."},
+ *
+ *   "mode": "tun",                    ("tun": a utun interface and routes,
+ *                                      needs root. "proxy": no interface;
+ *                                      the tunnel is reached through a local
+ *                                      SOCKS5/HTTP proxy, no root needed)
+ *   "proxy": {                        (proxy mode only)
+ *     "listen": "127.0.0.1", "port": 1080,   (port 0 picks a free one)
+ *     "pac": ""                       (served at /proxy.pac when not empty)
+ *   }
  * }
  *
  * On success returns a session and leaves *error_json NULL. On failure
@@ -148,7 +158,8 @@ void ovpn_session_send_cr_response(ovpn_session *session, const char *response);
  * {"defined": true, "user": "...", "server_host": "...", "server_port": "...",
  *  "server_proto": "...", "server_ip": "...", "vpn_ip4": "...",
  *  "vpn_ip6": "...", "vpn_mtu": "...", "gateway4": "...", "gateway6": "...",
- *  "client_ip": "...", "tun_name": "utun5"}
+ *  "client_ip": "...", "tun_name": "utun5" ("proxy" in proxy mode),
+ *  "proxy": {"listen": "127.0.0.1", "port": 1080} | null}
  */
 char *ovpn_session_connection_info(ovpn_session *session);
 

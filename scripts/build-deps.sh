@@ -7,7 +7,8 @@ Usage:
   scripts/build-deps.sh [--arch arm64|x86_64]
 
 Downloads and builds the static third-party dependencies of libopenvpn:
-asio (with the OpenVPN 3 patches applied), lz4, OpenSSL and nlohmann/json.
+asio (with the OpenVPN 3 patches applied), lz4, OpenSSL, nlohmann/json and
+the lwIP sources used by the proxy mode.
 
 Environment overrides:
   LIBOPENVPN_DEPS_DIR        output root (default: build/deps); files are
@@ -55,6 +56,8 @@ OPENSSL_VERSION=3.5.9
 OPENSSL_SHA256=603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
 JSON_VERSION=3.12.0
 JSON_SHA256=aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63
+LWIP_VERSION=2.2.0
+LWIP_SHA256=631bead5344605141ab5367dc7913eb81671469d5467c40cdb29701313855afe
 
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu)}"
@@ -144,11 +147,31 @@ install_json() {
   touch "$stamp"
 }
 
+# lwIP is compiled by CMake together with the proxy engine, so only its
+# sources are staged here, with the patches in patches/lwip applied.
+install_lwip() {
+  local stamp="$PREFIX/.lwip-$LWIP_VERSION-$(cat "$PROJECT_DIR"/patches/lwip/*.patch | shasum -a 256 | cut -c 1-12)"
+  [[ -f "$stamp" ]] && return
+  fetch "https://github.com/lwip-tcpip/lwip/archive/refs/tags/STABLE-${LWIP_VERSION//./_}_RELEASE.tar.gz" "lwip-$LWIP_VERSION.tar.gz" "$LWIP_SHA256"
+  unpack "lwip-$LWIP_VERSION.tar.gz" "lwip-STABLE-${LWIP_VERSION//./_}_RELEASE"
+  rm -rf "$PREFIX/lwip"
+  mkdir -p "$PREFIX/lwip"
+  cp -R "$WORK_DIR/lwip-STABLE-${LWIP_VERSION//./_}_RELEASE/src" "$PREFIX/lwip/src"
+  echo "==> Patching lwIP"
+  local patch
+  for patch in "$PROJECT_DIR"/patches/lwip/*.patch; do
+    (cd "$PREFIX/lwip" && patch -p1 --quiet < "$patch")
+  done
+  rm -f "$PREFIX"/.lwip-*
+  touch "$stamp"
+}
+
 [[ -f "$OPENVPN3_DIR/client/ovpncli.hpp" ]] || git -C "$PROJECT_DIR" submodule update --init
 
 build_asio
 build_lz4
 build_openssl
 install_json
+install_lwip
 
 echo "==> Dependencies ready in $PREFIX"

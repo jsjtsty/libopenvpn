@@ -1,3 +1,6 @@
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <iostream>
@@ -6,6 +9,7 @@
 #include <readpassphrase.h>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 
 #include "server.hpp"
@@ -20,7 +24,7 @@ void usage()
     std::cerr << "Usage:\n"
                  "  nulopenconnect-helper version\n"
                  "  nulopenconnect-helper info\n"
-                 "  nulopenconnect-helper serve <socket> <state-dir> <uid> <gid>\n"
+                 "  nulopenconnect-helper serve <socket> <state-dir> <uid> <gid> [--parent PID]\n"
                  "  nulopenconnect-helper eval <profile.ovpn>\n"
                  "  nulopenconnect-helper connect <profile.ovpn> [--username NAME]\n";
 }
@@ -68,7 +72,12 @@ std::string prompt(const std::string &label, bool echo)
 
 int command_serve(int argc, char **argv)
 {
-    if (argc != 6)
+    // --parent: stop when that process exits, for a helper that the app
+    // starts for itself (proxy mode) rather than one that launchd keeps.
+    pid_t parent = 0;
+    if (argc == 8 && std::string(argv[6]) == "--parent")
+        parent = static_cast<pid_t>(std::strtol(argv[7], nullptr, 10));
+    else if (argc != 6)
     {
         usage();
         return 2;
@@ -84,7 +93,26 @@ int command_serve(int argc, char **argv)
     helper::Server server(options, tunnel);
     std::thread signals = start_signal_thread([&]
                                               { server.stop(); });
+    std::atomic<bool> done{false};
+    std::thread watcher;
+    if (parent > 0)
+    {
+        watcher = std::thread([&]
+                              {
+            while (!done.load())
+            {
+                if (::kill(parent, 0) != 0 && errno == ESRCH)
+                {
+                    server.stop();
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            } });
+    }
     const int result = server.run();
+    done.store(true);
+    if (watcher.joinable())
+        watcher.join();
     // Tear the tunnel down so routes and DNS are restored before launchd
     // restarts or unloads us.
     tunnel.disconnect();

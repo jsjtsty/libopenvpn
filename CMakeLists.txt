@@ -41,8 +41,29 @@ find_library(IOKIT IOKit REQUIRED)
 find_library(SYSTEM_CONFIGURATION SystemConfiguration REQUIRED)
 find_library(SECURITY Security REQUIRED)
 
+# lwIP, staged by scripts/build-deps.sh, is the IP stack of the proxy mode.
+set(LWIP_SRC ${LIBOPENVPN_DEPS_DIR}/lwip/src)
+if (NOT EXISTS ${LWIP_SRC}/core/tcp.c)
+    message(FATAL_ERROR "lwIP missing in ${LIBOPENVPN_DEPS_DIR}; run: scripts/build-deps.sh --arch ${LIBOPENVPN_ARCH}")
+endif ()
+set(LWIP_SOURCES)
+foreach (name init def dns inet_chksum ip mem memp netif pbuf raw stats sys tcp tcp_in tcp_out timeouts udp)
+    list(APPEND LWIP_SOURCES ${LWIP_SRC}/core/${name}.c)
+endforeach ()
+foreach (name icmp ip4 ip4_addr ip4_frag)
+    list(APPEND LWIP_SOURCES ${LWIP_SRC}/core/ipv4/${name}.c)
+endforeach ()
+foreach (name icmp6 inet6 ip6 ip6_addr ip6_frag nd6)
+    list(APPEND LWIP_SOURCES ${LWIP_SRC}/core/ipv6/${name}.c)
+endforeach ()
+set_source_files_properties(${LWIP_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
+
 add_library(libopenvpn STATIC
     src/libopenvpn.cpp
+    src/proxy/engine.cpp
+    src/proxy/netstack.cpp
+    src/proxy/proxy_server.cpp
+    ${LWIP_SOURCES}
     ${OPENVPN3_DIR}/openvpn/crypto/data_epoch.cpp
 )
 set_target_properties(libopenvpn PROPERTIES OUTPUT_NAME openvpn)
@@ -51,6 +72,9 @@ target_include_directories(libopenvpn
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE
         ${OPENVPN3_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/proxy/port
+        ${LWIP_SRC}/include
 )
 # Patched asio must come before any other copy.
 target_include_directories(libopenvpn SYSTEM BEFORE PRIVATE ${LIBOPENVPN_DEPS_DIR}/include)
@@ -79,6 +103,7 @@ add_executable(nulopenconnect-helper
     helper/main.cpp
     helper/server.cpp
     helper/tunnel.cpp
+    helper/sysproxy.cpp
 )
 target_include_directories(nulopenconnect-helper SYSTEM PRIVATE ${LIBOPENVPN_DEPS_DIR}/include)
 target_compile_definitions(nulopenconnect-helper PRIVATE

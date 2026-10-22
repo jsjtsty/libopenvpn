@@ -1,0 +1,73 @@
+--- a/src/core/tcp_in.c	2026-10-22 15:37:38
++++ b/src/core/tcp_in.c	2026-10-22 15:37:38
+@@ -1234,14 +1234,22 @@
+     } else if (TCP_SEQ_BETWEEN(ackno, pcb->lastack + 1, pcb->snd_nxt)) {
+       /* We come here when the ACK acknowledges new data. */
+       tcpwnd_size_t acked;
++      u8_t partial_ack = 0;
+ 
+       /* Reset the "IN Fast Retransmit" flag, since we are no longer
+          in fast retransmit. Also reset the congestion window to the
+-         slow start threshold. */
++         slow start threshold. A partial ACK (RFC 6582, NewReno) means
++         that more segments of the window were lost: stay in fast
++         recovery and retransmit the next one instead of waiting for
++         another three duplicate ACKs or a timeout. */
+       if (pcb->flags & TF_INFR) {
+-        tcp_clear_flags(pcb, TF_INFR);
+-        pcb->cwnd = pcb->ssthresh;
+-        pcb->bytes_acked = 0;
++        if (TCP_SEQ_LT(ackno, pcb->recover)) {
++          partial_ack = 1;
++        } else {
++          tcp_clear_flags(pcb, TF_INFR);
++          pcb->cwnd = pcb->ssthresh;
++          pcb->bytes_acked = 0;
++        }
+       }
+ 
+       /* Reset the number of retransmissions. */
+@@ -1260,7 +1268,11 @@
+       /* Update the congestion control variables (cwnd and
+          ssthresh). */
+       if (pcb->state >= ESTABLISHED) {
+-        if (pcb->cwnd < pcb->ssthresh) {
++        if (partial_ack) {
++          /* Deflate by the amount acked and add back one segment. */
++          pcb->cwnd = (pcb->cwnd > acked) ? (tcpwnd_size_t)(pcb->cwnd - acked) : 0;
++          TCP_WND_INC(pcb->cwnd, pcb->mss);
++        } else if (pcb->cwnd < pcb->ssthresh) {
+           tcpwnd_size_t increase;
+           /* limit to 1 SMSS segment during period following RTO */
+           u8_t num_seg = (pcb->flags & TF_RTO) ? 1 : 2;
+@@ -1304,6 +1316,10 @@
+         pcb->rtime = 0;
+       }
+ 
++      if (partial_ack && pcb->unacked != NULL) {
++        tcp_rexmit(pcb);
++      }
++
+       pcb->polltmr = 0;
+ 
+ #if TCP_OVERSIZE
+--- a/src/core/tcp_out.c	2026-10-22 15:37:38
++++ b/src/core/tcp_out.c	2026-10-22 15:37:38
+@@ -1811,6 +1811,7 @@
+ 
+       pcb->cwnd = pcb->ssthresh + 3 * pcb->mss;
+       tcp_set_flags(pcb, TF_INFR);
++      pcb->recover = pcb->snd_nxt;
+ 
+       /* Reset the retransmission timer to prevent immediate rto retransmissions */
+       pcb->rtime = 0;
+--- a/src/include/lwip/tcp.h	2026-10-22 15:37:38
++++ b/src/include/lwip/tcp.h	2026-10-22 15:37:38
+@@ -307,6 +307,7 @@
+   /* fast retransmit/recovery */
+   u8_t dupacks;
+   u32_t lastack; /* Highest acknowledged seqno. */
++  u32_t recover; /* NewReno: snd_nxt when fast recovery began (RFC 6582). */
+ 
+   /* congestion avoidance/control variables */
+   tcpwnd_size_t cwnd;

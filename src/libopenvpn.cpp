@@ -2,7 +2,13 @@
 // configuration macros must be consistent across everything that includes
 // the core headers.
 #define OPENVPN_CORE_API_VISIBILITY_HIDDEN
+// The tun backend is chosen per session (see tun_factory.hpp), so the core's
+// built-in selection is switched off.
+#define OPENVPN_EXTERNAL_TUN_FACTORY
 #include <client/ovpncli.cpp>
+
+#include <openvpn/apple/maclife.hpp>
+#include <openvpn/tun/mac/client/tuncli.hpp>
 
 #include <openssl/crypto.h>
 
@@ -15,6 +21,7 @@
 #include <nlohmann/json.hpp>
 
 #include "libopenvpn.h"
+#include "tun_factory.hpp"
 
 #ifndef LIBOPENVPN_VERSION
 #define LIBOPENVPN_VERSION "0.0.0"
@@ -169,6 +176,97 @@ struct ovpn_session final : private StopHolder, public api::OpenVPNClient
     {
     }
 
+    ~ovpn_session() override
+    {
+        stop_lifecycle();
+    }
+
+    // "mode": "tun" (default) or "proxy", with "proxy": {"listen", "port", "pac"}.
+    void configure_mode(const json &object)
+    {
+        const std::string mode = value_or<std::string>(object, "mode", "tun");
+        if (mode == "proxy")
+            mode_ = libovpn::TunMode::Proxy;
+        else if (mode == "tun")
+            mode_ = libovpn::TunMode::Tun;
+        else
+            throw std::invalid_argument("unknown mode: " + mode);
+
+        auto proxy = object.find("proxy");
+        if (proxy != object.end() && proxy->is_object())
+        {
+            proxy_.listen_host = value_or<std::string>(*proxy, "listen", proxy_.listen_host);
+            const int port = value_or<int>(*proxy, "port", proxy_.port);
+            if (port < 0 || port > 65535)
+                throw std::invalid_argument("invalid proxy port");
+            proxy_.port = static_cast<std::uint16_t>(port);
+            proxy_.pac_mode = value_or<std::string>(*proxy, "pac", "");
+            if (!proxy_.pac_mode.empty() && proxy_.pac_mode != "routes")
+                throw std::invalid_argument("unknown pac mode: " + proxy_.pac_mode);
+            auto domains = proxy->find("extra_domains");
+            if (domains != proxy->end() && domains->is_array())
+            {
+                for (const auto &domain : *domains)
+                    proxy_.extra_domains.push_back(domain.get<std::string>());
+            }
+        }
+    }
+
+    // The core's connection info, plus the proxy's address in proxy mode.
+    json connection_json()
+    {
+        json result = connection_info_to_json(connection_info());
+        result["proxy"] = proxy_info();
+        return result;
+    }
+
+    json proxy_info() const
+    {
+        std::lock_guard<std::mutex> lock(proxy_mutex_);
+        if (mode_ != libovpn::TunMode::Proxy || proxy_info_.port == 0)
+            return nullptr;
+        return {
+            {"listen", proxy_info_.host},
+            {"port", proxy_info_.port},
+            {"dns_servers", proxy_info_.dns_servers},
+            {"search_domains", proxy_info_.search_domains},
+            {"routes", proxy_info_.routes},
+            {"redirect_all", proxy_info_.redirect_all},
+            {"pac_url", proxy_info_.has_pac ? json("http://" + proxy_info_.host + ":" + std::to_string(proxy_info_.port) + "/proxy.pac") : json(nullptr)},
+        };
+    }
+
+    openvpn::TunClientFactory *new_tun_factory(const openvpn::ExternalTun::Config &conf, const openvpn::OptionList &) override
+    {
+        if (mode_ == libovpn::TunMode::Proxy)
+        {
+            auto *config = new libovpn::proxy_tun::ProxyConfig;
+            config->tun_prop = conf.tun_prop;
+            config->frame = conf.frame;
+            config->stats = conf.stats;
+            config->settings = proxy_;
+            config->listener = [this](const libovpn::ProxyInfo &info) {
+                std::lock_guard<std::mutex> lock(proxy_mutex_);
+                proxy_info_ = info;
+            };
+            return config;
+        }
+
+        // Same setup as the core's own macOS branch.
+        openvpn::TunMac::ClientConfig::Ptr config = openvpn::TunMac::ClientConfig::new_obj();
+        config->tun_prop = conf.tun_prop;
+        config->frame = conf.frame;
+        config->stats = conf.stats;
+        config->stop = conf.stop;
+        if (conf.tun_persist)
+        {
+            config->tun_persist.reset(new openvpn::TunMac::TunPersist(true, openvpn::TunWrapObjRetain::NO_RETAIN, nullptr));
+            // The remote list is what makes remote_bypass work.
+            config->tun_prop.remote_bypass = true;
+        }
+        return new libovpn::DelegatingFactory(config);
+    }
+
     void request_stop()
     {
         // Unlike OpenVPNClient::stop(), this also works before the session
@@ -192,6 +290,9 @@ struct ovpn_session final : private StopHolder, public api::OpenVPNClient
 
     void event(const api::Event &event) override
     {
+        // The core's log context is only set up inside connect(), which is
+        // where the lifecycle monitor wants to capture it.
+        start_lifecycle();
         if (event.fatal)
         {
             std::lock_guard<std::mutex> lock(fatal_mutex_);
@@ -206,7 +307,7 @@ struct ovpn_session final : private StopHolder, public api::OpenVPNClient
             {"fatal", event.fatal},
         };
         if (event.name == "CONNECTED")
-            object["connection"] = connection_info_to_json(connection_info());
+            object["connection"] = connection_json();
         const std::string text = object.dump(-1, ' ', false, json::error_handler_t::replace);
         callbacks_.on_event(callbacks_.context, text.c_str());
     }
@@ -235,6 +336,16 @@ struct ovpn_session final : private StopHolder, public api::OpenVPNClient
         request.errorText = "external PKI is not supported";
     }
 
+    // Called by ovpn_session_run() once connect() has returned.
+    void stop_lifecycle()
+    {
+        if (lifecycle_)
+        {
+            lifecycle_->stop();
+            lifecycle_.reset();
+        }
+    }
+
   protected:
     openvpn::Stop *get_async_stop() override
     {
@@ -242,7 +353,36 @@ struct ovpn_session final : private StopHolder, public api::OpenVPNClient
     }
 
   private:
+    // Sleep, wake-up and network changes: the pieces of the core's macOS
+    // client lifecycle that the external tun factory switches off.
+    struct LifecycleBridge final : openvpn::ClientLifeCycle::NotifyCallback
+    {
+        explicit LifecycleBridge(ovpn_session &session)
+            : session_(session)
+        {
+        }
+        void cln_stop() override { session_.request_stop(); }
+        void cln_pause(const std::string &reason) override { session_.pause(reason); }
+        void cln_resume() override { session_.resume(); }
+        void cln_reconnect(int seconds) override { session_.reconnect(seconds); }
+        ovpn_session &session_;
+    };
+
+    void start_lifecycle()
+    {
+        if (lifecycle_)
+            return;
+        lifecycle_.reset(new openvpn::MacLifeCycle);
+        lifecycle_->start(&lifecycle_bridge_);
+    }
+
     ovpn_callbacks callbacks_;
+    libovpn::TunMode mode_ = libovpn::TunMode::Tun;
+    libovpn::ProxySettings proxy_;
+    mutable std::mutex proxy_mutex_;
+    libovpn::ProxyInfo proxy_info_;
+    LifecycleBridge lifecycle_bridge_{*this};
+    openvpn::ClientLifeCycle::Ptr lifecycle_;
     mutable std::mutex fatal_mutex_;
     json fatal_error_;
 };
@@ -324,6 +464,7 @@ ovpn_session *ovpn_session_create(const char *config_json, ovpn_callbacks callba
     {
         const json object = parse_object(config_json);
         auto session = std::make_unique<ovpn_session>(callbacks);
+        session->configure_mode(object);
 
         const api::EvalConfig eval = session->eval_config(make_config(object));
         if (eval.error)
@@ -367,6 +508,7 @@ char *ovpn_session_run(ovpn_session *session)
     try
     {
         const api::Status status = session->connect();
+        session->stop_lifecycle();
         if (status.error)
             return to_c_string(error_object(status.message, status.status));
         const json fatal = session->fatal_error();
@@ -414,7 +556,7 @@ char *ovpn_session_connection_info(ovpn_session *session)
 {
     if (!session)
         return to_c_string({{"defined", false}});
-    return to_c_string(connection_info_to_json(session->connection_info()));
+    return to_c_string(session->connection_json());
 }
 
 char *ovpn_session_stats(ovpn_session *session)

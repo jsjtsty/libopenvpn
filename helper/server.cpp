@@ -70,12 +70,15 @@ json error_response(const json &id, const std::string &code, const std::string &
 } // namespace
 
 Server::Server(ServerOptions options, Tunnel &tunnel)
-    : options_(std::move(options)), tunnel_(tunnel)
+    : options_(std::move(options)), tunnel_(tunnel), system_proxy_(options_.state_directory)
 {
 }
 
 int Server::run()
 {
+    // Undo what a helper that was killed left applied.
+    system_proxy_.recover();
+
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
     if (options_.socket_path.size() >= sizeof(address.sun_path))
@@ -200,6 +203,12 @@ void Server::handle_connection(int fd)
             break;
         }
 
+        if (request.value("command", "") == "system_proxy")
+        {
+            hold_system_proxy(fd, buffer, request, id);
+            break;
+        }
+
         json response;
         try
         {
@@ -269,6 +278,50 @@ json Server::dispatch(const json &request)
         return json::object();
     }
     throw CommandError("unknown_command", "unknown command: " + command);
+}
+
+void Server::hold_system_proxy(int fd, std::string &buffer, const json &request, const json &id)
+{
+    int lease = 0;
+    try
+    {
+        const json result = system_proxy_.apply(request);
+        lease = ++system_proxy_lease_;
+        if (!write_line(fd, {{"id", id}, {"ok", true}, {"data", result}}))
+        {
+            if (lease == system_proxy_lease_)
+                system_proxy_.restore();
+            return;
+        }
+    }
+    catch (const CommandError &e)
+    {
+        write_line(fd, error_response(id, e.code, e.what()));
+        return;
+    }
+    catch (const std::exception &e)
+    {
+        write_line(fd, error_response(id, "system_proxy_failed", e.what()));
+        return;
+    }
+
+    // Held until the client closes the connection or asks to release.
+    std::string line;
+    while (read_line(fd, buffer, line))
+    {
+        try
+        {
+            if (!line.empty() && json::parse(line).value("command", "") == "system_proxy_off")
+                break;
+        }
+        catch (const std::exception &)
+        {
+        }
+    }
+    // A newer lease owns the settings now.
+    if (lease == system_proxy_lease_)
+        system_proxy_.restore();
+    write_line(fd, {{"id", id}, {"ok", true}, {"data", json::object()}});
 }
 
 void Server::stream_subscription(int fd)

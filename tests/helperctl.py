@@ -2,7 +2,8 @@
 """Talks to a running nulopenconnect-helper for manual testing.
 
   helperctl.py SOCKET version|status|disconnect|logs
-  helperctl.py SOCKET connect PROFILE.ovpn [USERNAME PASSWORD]
+  helperctl.py SOCKET connect PROFILE.ovpn [USERNAME PASSWORD] [KEY=JSON ...]
+    e.g. mode=\"proxy\" 'proxy={"port": 1080}'
   helperctl.py SOCKET subscribe [SECONDS]
 """
 
@@ -54,8 +55,13 @@ def main(argv):
     if command == "connect":
         with open(argv[3], encoding="utf-8") as profile:
             config = {"content": profile.read()}
-        if len(argv) > 5:
-            config.update(username=argv[4], password=argv[5])
+        rest = argv[4:]
+        if len(rest) >= 2 and "=" not in rest[0]:
+            config.update(username=rest[0], password=rest[1])
+            rest = rest[2:]
+        for extra in rest:
+            key, _, value = extra.partition("=")
+            config[key] = json.loads(value)
         fields = {"profile_id": argv[3], "config": config}
     print(json.dumps(request(path, command, **fields), indent=2))
     return 0
