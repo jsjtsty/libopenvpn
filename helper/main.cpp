@@ -4,6 +4,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <pthread.h>
 #include <readpassphrase.h>
@@ -26,6 +27,8 @@ void usage()
                  "  nulopenconnect-helper info\n"
                  "  nulopenconnect-helper serve <socket> <state-dir> <uid> <gid> [--parent PID]\n"
                  "  nulopenconnect-helper eval <profile.ovpn>\n"
+                 "  nulopenconnect-helper merge-profile <profile.ovpn>   (JSON on stdout)\n"
+                 "  nulopenconnect-helper eval-profile                   (JSON request on stdin, JSON on stdout)\n"
                  "  nulopenconnect-helper connect <profile.ovpn> [--username NAME]\n";
 }
 
@@ -130,6 +133,35 @@ int command_eval(int argc, char **argv)
     const json profile = load_profile(argv[2]);
     const json config = {{"content", profile["content"]}};
     std::cout << take_json(ovpn_eval_profile(config.dump().c_str())).dump(2) << '\n';
+    return 0;
+}
+
+// merge-profile and eval-profile expose ovpn_merge_profile_file() and
+// ovpn_eval_profile() to the app, which does not link the library itself. They
+// print the library's JSON as it is; failures are {"ok": false, ...} with exit
+// status 0, so that a non-zero status only ever means the helper itself broke.
+int command_merge_profile(int argc, char **argv)
+{
+    if (argc != 3)
+    {
+        usage();
+        return 2;
+    }
+    std::unique_ptr<char, decltype(&ovpn_string_free)> result(ovpn_merge_profile_file(argv[2]), ovpn_string_free);
+    std::cout << result.get() << '\n';
+    return 0;
+}
+
+int command_eval_profile(int argc, char **)
+{
+    if (argc != 2)
+    {
+        usage();
+        return 2;
+    }
+    const std::string request{std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>()};
+    std::unique_ptr<char, decltype(&ovpn_string_free)> result(ovpn_eval_profile(request.c_str()), ovpn_string_free);
+    std::cout << result.get() << '\n';
     return 0;
 }
 
@@ -275,6 +307,10 @@ int main(int argc, char **argv)
             return command_serve(argc, argv);
         if (command == "eval")
             return command_eval(argc, argv);
+        if (command == "merge-profile")
+            return command_merge_profile(argc, argv);
+        if (command == "eval-profile")
+            return command_eval_profile(argc, argv);
         if (command == "connect")
             return command_connect(argc, argv);
     }

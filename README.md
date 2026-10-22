@@ -68,6 +68,8 @@ nulopenconnect-helper version                       # plain version string
 nulopenconnect-helper info                          # library, core and OpenSSL versions as JSON
 nulopenconnect-helper serve <socket> <state-dir> <uid> <gid> [--parent PID]
 nulopenconnect-helper eval <profile.ovpn>
+nulopenconnect-helper merge-profile <profile.ovpn>  # JSON, for the app
+nulopenconnect-helper eval-profile                  # JSON request on stdin, JSON on stdout
 sudo nulopenconnect-helper connect <profile.ovpn> [--username NAME]
 ```
 
