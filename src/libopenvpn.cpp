@@ -1,34 +1,26 @@
-// The OpenVPN 3 client API is compiled into this translation unit, as its
-// configuration macros must be consistent across everything that includes
-// the core headers.
-#define OPENVPN_CORE_API_VISIBILITY_HIDDEN
-// The tun backend is chosen per session (see tun_factory.hpp), so the core's
-// built-in selection is switched off.
-#define OPENVPN_EXTERNAL_TUN_FACTORY
-#include <client/ovpncli.cpp>
-
-#include <openvpn/apple/maclife.hpp>
-#include <openvpn/tun/mac/client/tuncli.hpp>
-
+// The C API: JSON in and out over the plain types of core.hpp. The OpenVPN 3
+// core itself is used only in src/openvpn3/.
 #include <openssl/crypto.h>
 
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 
 #include <nlohmann/json.hpp>
 
+#include "core.hpp"
 #include "libopenvpn.h"
-#include "tun_factory.hpp"
+#include "proxy_backend.hpp"
 
 #ifndef LIBOPENVPN_VERSION
 #define LIBOPENVPN_VERSION "0.0.0"
 #endif
 
 using nlohmann::json;
-namespace api = openvpn::ClientAPI;
+namespace core = libovpn::core;
 
 namespace {
 
@@ -72,113 +64,97 @@ json parse_object(const char *text)
     return result;
 }
 
-api::Config make_config(const json &object)
+core::Config make_config(const json &object)
 {
-    api::Config config;
+    core::Config config;
     config.content = value_or<std::string>(object, "content", "");
     if (config.content.empty())
         throw std::invalid_argument("profile content is empty");
 
-    config.privateKeyPassword = value_or<std::string>(object, "private_key_password", "");
-    config.serverOverride = value_or<std::string>(object, "server_override", "");
-    config.portOverride = value_or<std::string>(object, "port_override", "");
-    config.protoOverride = value_or<std::string>(object, "proto_override", "");
-    config.connTimeout = value_or<int>(object, "connect_timeout", 0);
-    config.allowLocalLanAccess = value_or<bool>(object, "allow_local_lan_access", false);
-    config.googleDnsFallback = value_or<bool>(object, "google_dns_fallback", false);
-    config.tunPersist = value_or<bool>(object, "tun_persist", true);
-    config.compressionMode = value_or<std::string>(object, "compression_mode", "");
-    config.tlsVersionMinOverride = value_or<std::string>(object, "tls_version_min_override", "");
-    config.enableLegacyAlgorithms = value_or<bool>(object, "enable_legacy_algorithms", false);
-    config.disableClientCert = value_or<bool>(object, "disable_client_cert", false);
-    config.ssoMethods = value_or<std::string>(object, "sso_methods", "openurl,webauth,crtext");
-    config.guiVersion = value_or<std::string>(object, "gui_version", "libopenvpn " LIBOPENVPN_VERSION);
-    // INFO events carry the server's WEB_AUTH / OPEN_URL / CR_TEXT requests.
-    config.info = true;
+    config.private_key_password = value_or<std::string>(object, "private_key_password", "");
+    config.server_override = value_or<std::string>(object, "server_override", "");
+    config.port_override = value_or<std::string>(object, "port_override", "");
+    config.proto_override = value_or<std::string>(object, "proto_override", "");
+    config.connect_timeout = value_or<int>(object, "connect_timeout", 0);
+    config.allow_local_lan_access = value_or<bool>(object, "allow_local_lan_access", false);
+    config.google_dns_fallback = value_or<bool>(object, "google_dns_fallback", false);
+    config.tun_persist = value_or<bool>(object, "tun_persist", true);
+    config.compression_mode = value_or<std::string>(object, "compression_mode", "");
+    config.tls_version_min_override = value_or<std::string>(object, "tls_version_min_override", "");
+    config.enable_legacy_algorithms = value_or<bool>(object, "enable_legacy_algorithms", false);
+    config.disable_client_cert = value_or<bool>(object, "disable_client_cert", false);
+    config.sso_methods = value_or<std::string>(object, "sso_methods", "openurl,webauth,crtext");
+    config.gui_version = value_or<std::string>(object, "gui_version", "libopenvpn " LIBOPENVPN_VERSION);
 
     auto peer_info = object.find("peer_info");
     if (peer_info != object.end() && peer_info->is_object())
     {
         for (const auto &[key, value] : peer_info->items())
-            config.peerInfo.emplace_back(key, value.get<std::string>());
+            config.peer_info.emplace_back(key, value.get<std::string>());
     }
     return config;
 }
 
-json eval_to_json(const api::EvalConfig &eval)
+json eval_to_json(const core::EvalResult &eval)
 {
     if (eval.error)
         return error_object(eval.message);
 
     json servers = json::array();
-    for (const auto &server : eval.serverList)
-        servers.push_back({{"server", server.server}, {"friendly_name", server.friendlyName}});
+    for (const auto &server : eval.servers)
+        servers.push_back({{"server", server.server}, {"friendly_name", server.friendly_name}});
 
     json static_challenge = nullptr;
-    if (!eval.staticChallenge.empty())
-        static_challenge = {{"text", eval.staticChallenge}, {"echo", eval.staticChallengeEcho}};
+    if (!eval.static_challenge.empty())
+        static_challenge = {{"text", eval.static_challenge}, {"echo", eval.static_challenge_echo}};
 
     return {
         {"ok", true},
-        {"profile_name", eval.profileName},
-        {"friendly_name", eval.friendlyName},
+        {"profile_name", eval.profile_name},
+        {"friendly_name", eval.friendly_name},
         {"autologin", eval.autologin},
-        {"external_pki", eval.externalPki},
-        {"private_key_password_required", eval.privateKeyPasswordRequired},
-        {"allow_password_save", eval.allowPasswordSave},
-        {"userlocked_username", eval.userlockedUsername},
+        {"external_pki", eval.external_pki},
+        {"private_key_password_required", eval.private_key_password_required},
+        {"allow_password_save", eval.allow_password_save},
+        {"userlocked_username", eval.userlocked_username},
         {"static_challenge", static_challenge},
-        {"remote", {{"host", eval.remoteHost}, {"port", eval.remotePort}, {"proto", eval.remoteProto}}},
+        {"remote", {{"host", eval.remote_host}, {"port", eval.remote_port}, {"proto", eval.remote_proto}}},
         {"servers", servers},
     };
 }
 
-json connection_info_to_json(const api::ConnectionInfo &info)
+json connection_info_to_json(const core::ConnectionInfo &info)
 {
     return {
         {"defined", info.defined},
         {"user", info.user},
-        {"server_host", info.serverHost},
-        {"server_port", info.serverPort},
-        {"server_proto", info.serverProto},
-        {"server_ip", info.serverIp},
-        {"vpn_ip4", info.vpnIp4},
-        {"vpn_ip6", info.vpnIp6},
-        {"vpn_mtu", info.vpnMtu},
-        {"gateway4", info.gw4},
-        {"gateway6", info.gw6},
-        {"client_ip", info.clientIp},
-        {"tun_name", info.tunName},
+        {"server_host", info.server_host},
+        {"server_port", info.server_port},
+        {"server_proto", info.server_proto},
+        {"server_ip", info.server_ip},
+        {"vpn_ip4", info.vpn_ip4},
+        {"vpn_ip6", info.vpn_ip6},
+        {"vpn_mtu", info.vpn_mtu},
+        {"gateway4", info.gateway4},
+        {"gateway6", info.gateway6},
+        {"client_ip", info.client_ip},
+        {"tun_name", info.tun_name},
     };
 }
 
-std::string trim_line(std::string text)
+json status_to_json(const core::Status &status)
 {
-    while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
-        text.pop_back();
-    return text;
+    return error_object(status.message, status.status);
 }
-
-// The core keeps scopes registered on the async stop object until the
-// OpenVPNClient base is destroyed, so the Stop must live in a base that is
-// constructed before it and destroyed after it.
-struct StopHolder
-{
-    openvpn::Stop stop_;
-};
 
 } // namespace
 
-struct ovpn_session final : private StopHolder, public api::OpenVPNClient
+struct ovpn_session final : public core::SessionObserver
 {
     explicit ovpn_session(ovpn_callbacks callbacks)
-        : callbacks_(callbacks)
+        : callbacks_(callbacks),
+          core_(*this)
     {
-    }
-
-    ~ovpn_session() override
-    {
-        stop_lifecycle();
     }
 
     // "mode": "tun" (default) or "proxy", with "proxy": {"listen", "port", "pac"}.
@@ -186,9 +162,12 @@ struct ovpn_session final : private StopHolder, public api::OpenVPNClient
     {
         const std::string mode = value_or<std::string>(object, "mode", "tun");
         if (mode == "proxy")
-            mode_ = libovpn::TunMode::Proxy;
+        {
+            proxy_mode_ = true;
+            core_.set_backend_factory([this]() { return make_backend(); });
+        }
         else if (mode == "tun")
-            mode_ = libovpn::TunMode::Tun;
+            proxy_mode_ = false;
         else
             throw std::invalid_argument("unknown mode: " + mode);
 
@@ -215,7 +194,7 @@ struct ovpn_session final : private StopHolder, public api::OpenVPNClient
     // The core's connection info, plus the proxy's address in proxy mode.
     json connection_json()
     {
-        json result = connection_info_to_json(connection_info());
+        json result = connection_info_to_json(core_.connection_info());
         result["proxy"] = proxy_info();
         return result;
     }
@@ -223,7 +202,7 @@ struct ovpn_session final : private StopHolder, public api::OpenVPNClient
     json proxy_info() const
     {
         std::lock_guard<std::mutex> lock(proxy_mutex_);
-        if (mode_ != libovpn::TunMode::Proxy || proxy_info_.port == 0)
+        if (!proxy_mode_ || proxy_info_.port == 0)
             return nullptr;
         return {
             {"listen", proxy_info_.host},
@@ -236,68 +215,8 @@ struct ovpn_session final : private StopHolder, public api::OpenVPNClient
         };
     }
 
-    openvpn::TunClientFactory *new_tun_factory(const openvpn::ExternalTun::Config &conf, const openvpn::OptionList &) override
+    void on_event(const core::Event &event) override
     {
-        if (mode_ == libovpn::TunMode::Proxy)
-        {
-            auto *config = new libovpn::proxy_tun::ProxyConfig;
-            config->tun_prop = conf.tun_prop;
-            config->frame = conf.frame;
-            config->stats = conf.stats;
-            config->settings = proxy_;
-            config->listener = [this](const libovpn::ProxyInfo &info) {
-                std::lock_guard<std::mutex> lock(proxy_mutex_);
-                proxy_info_ = info;
-            };
-            return config;
-        }
-
-        // Same setup as the core's own macOS branch.
-        openvpn::TunMac::ClientConfig::Ptr config = openvpn::TunMac::ClientConfig::new_obj();
-        config->tun_prop = conf.tun_prop;
-        config->frame = conf.frame;
-        config->stats = conf.stats;
-        config->stop = conf.stop;
-        if (conf.tun_persist)
-        {
-            config->tun_persist.reset(new openvpn::TunMac::TunPersist(true, openvpn::TunWrapObjRetain::NO_RETAIN, nullptr));
-            // The remote list is what makes remote_bypass work.
-            config->tun_prop.remote_bypass = true;
-        }
-        return new libovpn::DelegatingFactory(config);
-    }
-
-    void request_stop()
-    {
-        // Unlike OpenVPNClient::stop(), this also works before the session
-        // has finished setting up: scopes created after the stop register
-        // run their handler immediately.
-        stop_.stop();
-    }
-
-    // connect() reports success after most fatal errors, which only arrive
-    // as events, so remember the last one for the run result.
-    json fatal_error() const
-    {
-        std::lock_guard<std::mutex> lock(fatal_mutex_);
-        return fatal_error_;
-    }
-
-    bool pause_on_connection_timeout() override
-    {
-        return false;
-    }
-
-    void event(const api::Event &event) override
-    {
-        // The core's log context is only set up inside connect(), which is
-        // where the lifecycle monitor wants to capture it.
-        start_lifecycle();
-        if (event.fatal)
-        {
-            std::lock_guard<std::mutex> lock(fatal_mutex_);
-            fatal_error_ = error_object(event.info.empty() ? event.name : event.info, event.name);
-        }
         if (!callbacks_.on_event)
             return;
         json object = {
@@ -312,79 +231,32 @@ struct ovpn_session final : private StopHolder, public api::OpenVPNClient
         callbacks_.on_event(callbacks_.context, text.c_str());
     }
 
-    void acc_event(const api::AppCustomControlMessageEvent &) override
+    void on_log(const std::string &line) override
     {
+        if (callbacks_.on_log)
+            callbacks_.on_log(callbacks_.context, line.c_str());
     }
 
-    void log(const api::LogInfo &info) override
+    core::Session &core()
     {
-        if (!callbacks_.on_log)
-            return;
-        const std::string line = trim_line(info.text);
-        callbacks_.on_log(callbacks_.context, line.c_str());
-    }
-
-    void external_pki_cert_request(api::ExternalPKICertRequest &request) override
-    {
-        request.error = true;
-        request.errorText = "external PKI is not supported";
-    }
-
-    void external_pki_sign_request(api::ExternalPKISignRequest &request) override
-    {
-        request.error = true;
-        request.errorText = "external PKI is not supported";
-    }
-
-    // Called by ovpn_session_run() once connect() has returned.
-    void stop_lifecycle()
-    {
-        if (lifecycle_)
-        {
-            lifecycle_->stop();
-            lifecycle_.reset();
-        }
-    }
-
-  protected:
-    openvpn::Stop *get_async_stop() override
-    {
-        return &stop_;
+        return core_;
     }
 
   private:
-    // Sleep, wake-up and network changes: the pieces of the core's macOS
-    // client lifecycle that the external tun factory switches off.
-    struct LifecycleBridge final : openvpn::ClientLifeCycle::NotifyCallback
+    std::unique_ptr<core::TunnelBackend> make_backend()
     {
-        explicit LifecycleBridge(ovpn_session &session)
-            : session_(session)
-        {
-        }
-        void cln_stop() override { session_.request_stop(); }
-        void cln_pause(const std::string &reason) override { session_.pause(reason); }
-        void cln_resume() override { session_.resume(); }
-        void cln_reconnect(int seconds) override { session_.reconnect(seconds); }
-        ovpn_session &session_;
-    };
-
-    void start_lifecycle()
-    {
-        if (lifecycle_)
-            return;
-        lifecycle_.reset(new openvpn::MacLifeCycle);
-        lifecycle_->start(&lifecycle_bridge_);
+        return std::make_unique<libovpn::ProxyBackend>(proxy_, [this](const libovpn::ProxyInfo &info) {
+            std::lock_guard<std::mutex> lock(proxy_mutex_);
+            proxy_info_ = info;
+        });
     }
 
     ovpn_callbacks callbacks_;
-    libovpn::TunMode mode_ = libovpn::TunMode::Tun;
+    bool proxy_mode_ = false;
     libovpn::ProxySettings proxy_;
     mutable std::mutex proxy_mutex_;
     libovpn::ProxyInfo proxy_info_;
-    LifecycleBridge lifecycle_bridge_{*this};
-    openvpn::ClientLifeCycle::Ptr lifecycle_;
-    mutable std::mutex fatal_mutex_;
-    json fatal_error_;
+    core::Session core_;
 };
 
 extern "C" {
@@ -396,11 +268,12 @@ void ovpn_string_free(char *string)
 
 char *ovpn_version(void)
 {
+    const core::Version version = core::version();
     return to_c_string({
         {"library", LIBOPENVPN_VERSION},
-        {"core", OPENVPN_VERSION},
-        {"platform", api::OpenVPNClientHelper::platform()},
-        {"copyright", api::OpenVPNClientHelper::copyright()},
+        {"core", version.core},
+        {"platform", version.platform},
+        {"copyright", version.copyright},
         {"ssl", OpenSSL_version(OPENSSL_VERSION)},
     });
 }
@@ -411,15 +284,14 @@ char *ovpn_merge_profile_file(const char *path)
     {
         if (!path)
             return to_c_string(error_object("missing profile path"));
-        api::OpenVPNClientHelper helper;
-        const api::MergeConfig merged = helper.merge_config(path, true);
+        const core::MergeResult merged = core::merge_profile_file(path);
         if (merged.status != "MERGE_SUCCESS")
-            return to_c_string(error_object(merged.errorText, merged.status));
+            return to_c_string(error_object(merged.error_text, merged.status));
         return to_c_string({
             {"ok", true},
             {"basename", merged.basename},
-            {"content", merged.profileContent},
-            {"references", merged.refPathList},
+            {"content", merged.content},
+            {"references", merged.references},
         });
     }
     catch (const std::exception &e)
@@ -432,9 +304,7 @@ char *ovpn_eval_profile(const char *config_json)
 {
     try
     {
-        const api::Config config = make_config(parse_object(config_json));
-        api::OpenVPNClientHelper helper;
-        return to_c_string(eval_to_json(helper.eval_config(config)));
+        return to_c_string(eval_to_json(core::eval_config(make_config(parse_object(config_json)))));
     }
     catch (const std::exception &e)
     {
@@ -444,15 +314,15 @@ char *ovpn_eval_profile(const char *config_json)
 
 char *ovpn_parse_dynamic_challenge(const char *cookie)
 {
-    api::DynamicChallenge challenge;
-    if (!cookie || !api::OpenVPNClientHelper::parse_dynamic_challenge(cookie, challenge))
+    core::DynamicChallenge challenge;
+    if (!cookie || !core::parse_dynamic_challenge(cookie, challenge))
         return to_c_string(error_object("invalid dynamic challenge cookie"));
     return to_c_string({
         {"ok", true},
         {"challenge", challenge.challenge},
         {"echo", challenge.echo},
-        {"response_required", challenge.responseRequired},
-        {"state_id", challenge.stateID},
+        {"response_required", challenge.response_required},
+        {"state_id", challenge.state_id},
     });
 }
 
@@ -466,7 +336,7 @@ ovpn_session *ovpn_session_create(const char *config_json, ovpn_callbacks callba
         auto session = std::make_unique<ovpn_session>(callbacks);
         session->configure_mode(object);
 
-        const api::EvalConfig eval = session->eval_config(make_config(object));
+        const core::EvalResult eval = session->core().eval_config(make_config(object));
         if (eval.error)
         {
             if (error_json)
@@ -474,20 +344,20 @@ ovpn_session *ovpn_session_create(const char *config_json, ovpn_callbacks callba
             return nullptr;
         }
 
-        api::ProvideCreds creds;
+        core::Credentials creds;
         creds.username = value_or<std::string>(object, "username", "");
         creds.password = value_or<std::string>(object, "password", "");
-        creds.dynamicChallengeCookie = value_or<std::string>(object, "dynamic_challenge_cookie", "");
-        creds.response = creds.dynamicChallengeCookie.empty()
+        creds.dynamic_challenge_cookie = value_or<std::string>(object, "dynamic_challenge_cookie", "");
+        creds.response = creds.dynamic_challenge_cookie.empty()
                              ? value_or<std::string>(object, "static_challenge_response", "")
                              : value_or<std::string>(object, "dynamic_challenge_response", "");
-        if (!creds.username.empty() || !creds.password.empty() || !creds.dynamicChallengeCookie.empty())
+        if (!creds.username.empty() || !creds.password.empty() || !creds.dynamic_challenge_cookie.empty())
         {
-            const api::Status status = session->provide_creds(creds);
+            const core::Status status = session->core().provide_credentials(creds);
             if (status.error)
             {
                 if (error_json)
-                    *error_json = to_c_string(error_object(status.message, status.status));
+                    *error_json = to_c_string(status_to_json(status));
                 return nullptr;
             }
         }
@@ -507,13 +377,9 @@ char *ovpn_session_run(ovpn_session *session)
         return to_c_string(error_object("missing session"));
     try
     {
-        const api::Status status = session->connect();
-        session->stop_lifecycle();
+        const core::Status status = session->core().run();
         if (status.error)
-            return to_c_string(error_object(status.message, status.status));
-        const json fatal = session->fatal_error();
-        if (!fatal.is_null())
-            return to_c_string(fatal);
+            return to_c_string(status_to_json(status));
         return to_c_string({{"ok", true}});
     }
     catch (const std::exception &e)
@@ -525,31 +391,31 @@ char *ovpn_session_run(ovpn_session *session)
 void ovpn_session_stop(ovpn_session *session)
 {
     if (session)
-        session->request_stop();
+        session->core().stop();
 }
 
 void ovpn_session_pause(ovpn_session *session, const char *reason)
 {
     if (session)
-        session->pause(reason ? reason : "");
+        session->core().pause(reason ? reason : "");
 }
 
 void ovpn_session_resume(ovpn_session *session)
 {
     if (session)
-        session->resume();
+        session->core().resume();
 }
 
 void ovpn_session_reconnect(ovpn_session *session, int seconds)
 {
     if (session)
-        session->reconnect(seconds);
+        session->core().reconnect(seconds);
 }
 
 void ovpn_session_send_cr_response(ovpn_session *session, const char *response)
 {
     if (session && response)
-        session->post_cc_msg("CR_RESPONSE," + openvpn::base64->encode(std::string(response)));
+        session->core().send_cr_response(response);
 }
 
 char *ovpn_session_connection_info(ovpn_session *session)
@@ -563,22 +429,21 @@ char *ovpn_session_stats(ovpn_session *session)
 {
     if (!session)
         return to_c_string(error_object("missing session"));
-    const api::TransportStats transport = session->transport_stats();
-    const api::InterfaceStats tun = session->tun_stats();
+    const core::Stats stats = session->core().stats();
     return to_c_string({
-        {"bytes_in", transport.bytesIn},
-        {"bytes_out", transport.bytesOut},
-        {"packets_in", transport.packetsIn},
-        {"packets_out", transport.packetsOut},
-        {"last_packet_received", transport.lastPacketReceived},
+        {"bytes_in", stats.bytes_in},
+        {"bytes_out", stats.bytes_out},
+        {"packets_in", stats.packets_in},
+        {"packets_out", stats.packets_out},
+        {"last_packet_received", stats.last_packet_received},
         {"tun",
          {
-             {"bytes_in", tun.bytesIn},
-             {"bytes_out", tun.bytesOut},
-             {"packets_in", tun.packetsIn},
-             {"packets_out", tun.packetsOut},
-             {"errors_in", tun.errorsIn},
-             {"errors_out", tun.errorsOut},
+             {"bytes_in", stats.tun.bytes_in},
+             {"bytes_out", stats.tun.bytes_out},
+             {"packets_in", stats.tun.packets_in},
+             {"packets_out", stats.tun.packets_out},
+             {"errors_in", stats.tun.errors_in},
+             {"errors_out", stats.tun.errors_out},
          }},
     });
 }

@@ -8,7 +8,9 @@ API, plus `nulopenconnect-helper`, the privileged component of the NulOpenConnec
 - `helper/`: runs one session at a time and serves the app over a Unix socket that only the
   owning user can reach. As a root LaunchDaemon it uses the core's built-in macOS utun, route
   and DNS handling (TUN mode). Started by the user, it runs sessions in proxy mode.
-- `src/proxy/`: the proxy mode, described below.
+- `src/openvpn3/`: the only code that uses the OpenVPN 3 core, behind the plain interface of
+  `src/core.hpp` (see its README for the licensing boundary).
+- `src/proxy/` and `src/proxy_backend.*`: the proxy mode, described below.
 - Dependencies (OpenSSL 3.5 LTS, lz4, asio with the OpenVPN 3 patches applied, and lwIP 2.2
   with the patches in `patches/lwip`) are built from pinned, checksummed sources and linked
   statically.
@@ -26,8 +28,8 @@ A session runs in one of two modes, chosen by `"mode"` in its config:
   to the system resolver when it pushed none. The listener also serves `/proxy.pac` when the
   config gives one.
 
-The core's tun backend is selected by `OPENVPN_EXTERNAL_TUN_FACTORY` (`src/tun_factory.hpp`),
-so TUN mode builds the core's macOS client itself, and `src/libopenvpn.cpp` runs the core's
+The core's tun backend is selected by `OPENVPN_EXTERNAL_TUN_FACTORY` (`src/openvpn3/tun_backend.hpp`),
+so TUN mode builds the core's macOS client itself, and `src/openvpn3/session.cpp` runs the core's
 sleep, wake-up and network-change monitor that the switch would otherwise leave out.
 
 lwIP is configured for throughput and patched where its loss recovery was the bottleneck:

@@ -60,6 +60,8 @@ set_source_files_properties(${LWIP_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
 
 add_library(libopenvpn STATIC
     src/libopenvpn.cpp
+    src/proxy_backend.cpp
+    src/openvpn3/session.cpp
     src/proxy/engine.cpp
     src/proxy/netstack.cpp
     src/proxy/proxy_server.cpp
