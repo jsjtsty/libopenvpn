@@ -1,0 +1,94 @@
+cmake_minimum_required(VERSION 3.24)
+
+project(libopenvpn VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if (NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET 14.0 CACHE STRING "Minimum macOS version" FORCE)
+endif ()
+
+if (NOT APPLE)
+    message(FATAL_ERROR "libopenvpn currently targets macOS only")
+endif ()
+
+# One architecture per build tree; scripts/build.sh combines them with lipo.
+if (CMAKE_OSX_ARCHITECTURES)
+    list(LENGTH CMAKE_OSX_ARCHITECTURES arch_count)
+    if (arch_count GREATER 1)
+        message(FATAL_ERROR "Build one architecture at a time; use scripts/build.sh for universal binaries")
+    endif ()
+    set(LIBOPENVPN_ARCH ${CMAKE_OSX_ARCHITECTURES})
+else ()
+    set(LIBOPENVPN_ARCH ${CMAKE_HOST_SYSTEM_PROCESSOR})
+endif ()
+
+set(OPENVPN3_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/openvpn3)
+set(LIBOPENVPN_DEPS_DIR ${CMAKE_CURRENT_SOURCE_DIR}/build/deps/${LIBOPENVPN_ARCH}
+    CACHE PATH "Prefix produced by scripts/build-deps.sh")
+
+if (NOT EXISTS ${OPENVPN3_DIR}/client/ovpncli.hpp)
+    message(FATAL_ERROR "openvpn3 submodule missing; run: git submodule update --init")
+endif ()
+if (NOT EXISTS ${LIBOPENVPN_DEPS_DIR}/lib/libssl.a)
+    message(FATAL_ERROR "Dependencies missing in ${LIBOPENVPN_DEPS_DIR}; run: scripts/build-deps.sh --arch ${LIBOPENVPN_ARCH}")
+endif ()
+
+find_library(CORE_FOUNDATION CoreFoundation REQUIRED)
+find_library(CORE_SERVICES CoreServices REQUIRED)
+find_library(IOKIT IOKit REQUIRED)
+find_library(SYSTEM_CONFIGURATION SystemConfiguration REQUIRED)
+find_library(SECURITY Security REQUIRED)
+
+add_library(libopenvpn STATIC
+    src/libopenvpn.cpp
+    ${OPENVPN3_DIR}/openvpn/crypto/data_epoch.cpp
+)
+set_target_properties(libopenvpn PROPERTIES OUTPUT_NAME openvpn)
+target_include_directories(libopenvpn
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    PRIVATE
+        ${OPENVPN3_DIR}
+)
+# Patched asio must come before any other copy.
+target_include_directories(libopenvpn SYSTEM BEFORE PRIVATE ${LIBOPENVPN_DEPS_DIR}/include)
+target_compile_definitions(libopenvpn PRIVATE
+    ASIO_STANDALONE
+    USE_ASIO
+    USE_OPENSSL
+    HAVE_LZ4
+    LIBOPENVPN_VERSION="${PROJECT_VERSION}"
+)
+target_compile_options(libopenvpn PRIVATE
+    -Wall -Wsign-compare -Wnon-virtual-dtor -Wno-enum-enum-conversion
+)
+target_link_libraries(libopenvpn PUBLIC
+    ${LIBOPENVPN_DEPS_DIR}/lib/libssl.a
+    ${LIBOPENVPN_DEPS_DIR}/lib/libcrypto.a
+    ${LIBOPENVPN_DEPS_DIR}/lib/liblz4.a
+    ${CORE_FOUNDATION}
+    ${CORE_SERVICES}
+    ${IOKIT}
+    ${SYSTEM_CONFIGURATION}
+    ${SECURITY}
+)
+
+add_executable(nulopenconnect-helper
+    helper/main.cpp
+    helper/server.cpp
+    helper/tunnel.cpp
+)
+target_include_directories(nulopenconnect-helper SYSTEM PRIVATE ${LIBOPENVPN_DEPS_DIR}/include)
+target_compile_definitions(nulopenconnect-helper PRIVATE
+    HELPER_VERSION="${PROJECT_VERSION}"
+)
+target_compile_options(nulopenconnect-helper PRIVATE -Wall -Wextra)
+target_link_libraries(nulopenconnect-helper PRIVATE libopenvpn)
+
+install(TARGETS libopenvpn nulopenconnect-helper)
+install(FILES include/libopenvpn.h DESTINATION include)
+
+add_executable(ovpn-smoke tests/smoke.c)
+target_link_libraries(ovpn-smoke PRIVATE libopenvpn)
