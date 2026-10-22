@@ -106,6 +106,9 @@ typedef struct ovpn_callbacks {
  *   "compression_mode": "",
  *   "tls_version_min_override": "",
  *   "enable_legacy_algorithms": false,
+ *   "disable_client_cert": false,     (connect without a client certificate
+ *                                      when the profile has none; otherwise
+ *                                      the core asks for external PKI)
  *   "sso_methods": "openurl,webauth,crtext",
  *   "gui_version": "NulOpenConnect 0.1.0",
  *   "peer_info": {"UV_...": "..."}

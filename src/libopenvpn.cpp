@@ -83,6 +83,7 @@ api::Config make_config(const json &object)
     config.compressionMode = value_or<std::string>(object, "compression_mode", "");
     config.tlsVersionMinOverride = value_or<std::string>(object, "tls_version_min_override", "");
     config.enableLegacyAlgorithms = value_or<bool>(object, "enable_legacy_algorithms", false);
+    config.disableClientCert = value_or<bool>(object, "disable_client_cert", false);
     config.ssoMethods = value_or<std::string>(object, "sso_methods", "openurl,webauth,crtext");
     config.guiVersion = value_or<std::string>(object, "gui_version", "libopenvpn " LIBOPENVPN_VERSION);
     // INFO events carry the server's WEB_AUTH / OPEN_URL / CR_TEXT requests.
