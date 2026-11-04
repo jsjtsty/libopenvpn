@@ -133,7 +133,7 @@ class ProxySession : public std::enable_shared_from_this<ProxySession>
     void read_handshake()
     {
         auto self = shared_from_this();
-        socket_.async_read_some(asio::buffer(read_buffer_), [this, self](const std::error_code &error, std::size_t count) {
+        socket_.async_read_some(asio::buffer(read_buffer_.data(), 32 * 1024), [this, self](const std::error_code &error, std::size_t count) {
             if (closed_)
                 return;
             if (error)
@@ -183,9 +183,9 @@ class ProxySession : public std::enable_shared_from_this<ProxySession>
             for (std::size_t i = 0; i < methods; ++i)
                 no_auth = no_auth || byte(2 + i) == 0x00;
             input_.erase(0, 2 + methods);
-            const char reply[2] = {0x05, static_cast<char>(no_auth ? 0x00 : 0xFF)};
+            auto reply = std::make_shared<std::array<char, 2>>(std::array<char, 2>{0x05, static_cast<char>(no_auth ? 0x00 : 0xFF)});
             auto self = shared_from_this();
-            asio::async_write(socket_, asio::buffer(reply, 2), [this, self, no_auth](const std::error_code &error, std::size_t) {
+            asio::async_write(socket_, asio::buffer(*reply), [this, self, reply, no_auth](const std::error_code &error, std::size_t) {
                 if (closed_)
                     return;
                 if (error || !no_auth)
@@ -406,6 +406,7 @@ class ProxySession : public std::enable_shared_from_this<ProxySession>
     void connect_target(const std::string &host, std::uint16_t port)
     {
         connecting_ = true;
+        target_pending_ = true;
         auto self = shared_from_this();
 
         timer_.expires_after(kConnectTimeout);
@@ -415,39 +416,50 @@ class ProxySession : public std::enable_shared_from_this<ProxySession>
             connect_failed(kSocksTtlExpired, "504 Gateway Timeout");
         });
 
-        server_.stack().resolve(host, [this, self, port](std::string address) {
+        server_.stack().resolve(host, [weak = weak_from_this(), port](std::string address) {
+            auto self = weak.lock();
+            if (!self)
+                return;
+            self->resolved_target(std::move(address), port);
+        });
+    }
+
+    void resolved_target(std::string address, std::uint16_t port)
+    {
+        auto self = shared_from_this();
+        if (closed_ || !target_pending_)
+            return;
+        target_pending_ = false;
+        if (address.empty())
+        {
+            connect_failed(kSocksHostUnreachable, "502 Bad Gateway");
+            return;
+        }
+        flow_ = server_.stack().create_flow();
+        flow_->on_connect = [this, self](bool ok) {
             if (closed_)
                 return;
-            if (address.empty())
+            if (!ok)
             {
-                connect_failed(kSocksHostUnreachable, "502 Bad Gateway");
+                connect_failed(kSocksRefused, "502 Bad Gateway");
                 return;
             }
-            flow_ = server_.stack().create_flow();
-            flow_->on_connect = [this, self](bool ok) {
-                if (closed_)
-                    return;
-                if (!ok)
-                {
-                    connect_failed(kSocksRefused, "502 Bad Gateway");
-                    return;
-                }
-                connected();
-            };
-            flow_->on_error = [this, self] {
-                if (closed_)
-                    return;
-                if (!relaying_)
-                    connect_failed(kSocksRefused, "502 Bad Gateway");
-                else
-                    finish(true);
-            };
-            flow_->connect(address, port);
-        });
+            connected();
+        };
+        flow_->on_error = [this, self] {
+            if (closed_)
+                return;
+            if (!relaying_)
+                connect_failed(kSocksRefused, "502 Bad Gateway");
+            else
+                finish(true);
+        };
+        flow_->connect(address, port);
     }
 
     void connect_failed(SocksReply socks_code, const char *http_status)
     {
+        target_pending_ = false;
         timer_.cancel();
         if (flow_)
         {
@@ -506,13 +518,14 @@ class ProxySession : public std::enable_shared_from_this<ProxySession>
     void begin_relay(std::string initial)
     {
         relaying_ = true;
+        read_buffer_.resize(256 * 1024);
         input_.clear();
         auto self = shared_from_this();
-        flow_->on_data = [this, self](std::string chunk) {
+        flow_->on_data = [this, self](std::shared_ptr<ReceivedPacket> chunk) {
             if (closed_)
                 return;
             to_client_.push_back(std::move(chunk));
-            pump_to_client();
+            schedule_client_write();
         };
         flow_->on_writable = [this, self] {
             if (!closed_)
@@ -522,9 +535,10 @@ class ProxySession : public std::enable_shared_from_this<ProxySession>
             if (closed_)
                 return;
             remote_eof_ = true;
-            pump_to_client();
+            schedule_client_write();
         };
         to_remote_ = std::move(initial);
+        upload_size_ = to_remote_.size();
         to_remote_offset_ = 0;
         if (to_remote_.empty())
             read_client();
@@ -534,10 +548,12 @@ class ProxySession : public std::enable_shared_from_this<ProxySession>
 
     void read_client()
     {
-        if (closed_ || client_reading_ || client_eof_ || to_remote_offset_ < to_remote_.size())
+        if (closed_ || client_reading_ || client_eof_ || to_remote_offset_ < upload_size_)
             return;
         client_reading_ = true;
         auto self = shared_from_this();
+        // The socket buffer stays intact until lwIP has accepted every
+        // byte. Reuse it directly, without copying or zero-filling a string.
         socket_.async_read_some(asio::buffer(read_buffer_), [this, self](const std::error_code &error, std::size_t count) {
             client_reading_ = false;
             if (closed_)
@@ -557,7 +573,7 @@ class ProxySession : public std::enable_shared_from_this<ProxySession>
                 }
                 return;
             }
-            to_remote_.assign(read_buffer_.data(), count);
+            upload_size_ = count;
             to_remote_offset_ = 0;
             pump_to_remote();
         });
@@ -567,17 +583,31 @@ class ProxySession : public std::enable_shared_from_this<ProxySession>
     {
         if (closed_ || !flow_)
             return;
-        while (to_remote_offset_ < to_remote_.size())
+        const auto *data = reinterpret_cast<const std::uint8_t *>(to_remote_.empty() ? read_buffer_.data() : to_remote_.data());
+        while (to_remote_offset_ < upload_size_)
         {
-            const std::size_t taken = flow_->write(reinterpret_cast<const std::uint8_t *>(to_remote_.data()) + to_remote_offset_,
-                                                   to_remote_.size() - to_remote_offset_);
+            const std::size_t taken = flow_->write(data + to_remote_offset_, upload_size_ - to_remote_offset_);
             if (taken == 0)
                 return; // continues from on_writable
             to_remote_offset_ += taken;
         }
         to_remote_.clear();
+        upload_size_ = 0;
         to_remote_offset_ = 0;
         read_client();
+    }
+
+    void schedule_client_write()
+    {
+        if (closed_ || writing_client_ || client_write_scheduled_)
+            return;
+        client_write_scheduled_ = true;
+        // Coalesce packets already ready in this event-loop turn without
+        // introducing a timer or an artificial latency floor.
+        asio::post(server_.io(), [self = shared_from_this()] {
+            self->client_write_scheduled_ = false;
+            self->pump_to_client();
+        });
     }
 
     void pump_to_client()
@@ -597,7 +627,17 @@ class ProxySession : public std::enable_shared_from_this<ProxySession>
         }
         writing_client_ = true;
         auto self = shared_from_this();
-        asio::async_write(socket_, asio::buffer(to_client_.front()), [this, self](const std::error_code &error, std::size_t count) {
+        client_buffers_.clear();
+        std::size_t packets = 0, bytes = 0;
+        for (const auto &packet : to_client_)
+        {
+            packet->append_buffers(client_buffers_);
+            bytes += packet->size();
+            ++packets;
+            if (bytes >= 256 * 1024 || client_buffers_.size() >= 64)
+                break;
+        }
+        asio::async_write(socket_, client_buffers_, [this, self, packets](const std::error_code &error, std::size_t count) {
             writing_client_ = false;
             if (closed_)
                 return;
@@ -608,7 +648,8 @@ class ProxySession : public std::enable_shared_from_this<ProxySession>
             }
             if (flow_)
                 flow_->ack(count);
-            to_client_.pop_front();
+            for (std::size_t i = 0; i < packets; ++i)
+                to_client_.pop_front();
             pump_to_client();
         });
     }
@@ -642,7 +683,10 @@ class ProxySession : public std::enable_shared_from_this<ProxySession>
         }
         // Deferred so that the callback that got us here can unwind first.
         auto self = shared_from_this();
-        asio::post(server_.io(), [this, self] { server_.remove(self); });
+        asio::post(server_.io(), [this, self, alive = server_.alive_] {
+            if (*alive)
+                server_.remove(self);
+        });
     }
 
     ProxyServer &server_;
@@ -658,12 +702,16 @@ class ProxySession : public std::enable_shared_from_this<ProxySession>
     bool socks_ = false;
     bool http_connect_ = false;
     bool connecting_ = false;
+    bool target_pending_ = false;
     bool relaying_ = false;
     bool closed_ = false;
 
     std::string to_remote_;
+    std::size_t upload_size_ = 0;
     std::size_t to_remote_offset_ = 0;
-    std::deque<std::string> to_client_;
+    std::deque<std::shared_ptr<ReceivedPacket>> to_client_;
+    std::vector<asio::const_buffer> client_buffers_;
+    bool client_write_scheduled_ = false;
     bool client_reading_ = false;
     bool client_eof_ = false;
     bool remote_eof_ = false;
@@ -682,6 +730,7 @@ ProxyServer::ProxyServer(asio::io_context &io, NetStack &stack, ProxyOptions opt
 ProxyServer::~ProxyServer()
 {
     stop();
+    *alive_ = false;
 }
 
 void ProxyServer::start()
@@ -714,8 +763,8 @@ void ProxyServer::start()
 
 void ProxyServer::accept()
 {
-    acceptor_.async_accept([this](const std::error_code &error, asio::ip::tcp::socket socket) {
-        if (!running_)
+    acceptor_.async_accept([this, alive = alive_](const std::error_code &error, asio::ip::tcp::socket socket) {
+        if (!*alive || !running_)
             return;
         if (!error)
         {

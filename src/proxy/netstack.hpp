@@ -15,9 +15,11 @@
 #include <vector>
 
 #include <asio/io_context.hpp>
+#include <asio/buffer.hpp>
 #include <asio/steady_timer.hpp>
 
 #include "engine.hpp"
+#include "dns_resolver.hpp"
 
 struct netif;
 struct pbuf;
@@ -26,6 +28,21 @@ struct tcp_pcb;
 namespace nulproxy {
 
 class NetStack;
+
+// Owns the pbuf received from lwIP until the local socket has consumed it.
+// Buffer descriptors refer directly to pbuf payloads; no payload copy.
+class ReceivedPacket
+{
+  public:
+    explicit ReceivedPacket(pbuf *packet) : packet_(packet) {}
+    ~ReceivedPacket();
+    ReceivedPacket(const ReceivedPacket &) = delete;
+    ReceivedPacket &operator=(const ReceivedPacket &) = delete;
+    std::size_t size() const;
+    void append_buffers(std::vector<asio::const_buffer> &buffers) const;
+  private:
+    pbuf *packet_;
+};
 
 // An outgoing TCP connection through the tunnel. Callbacks run on the
 // io_context thread and may release the flow.
@@ -39,7 +56,7 @@ class Flow : public std::enable_shared_from_this<Flow>
     // Data from the remote end. The consumer calls ack() once it has dealt
     // with it; until then lwIP's receive window stays closed over it, which
     // is the back-pressure towards the remote end.
-    std::function<void(std::string chunk)> on_data;
+    std::function<void(std::shared_ptr<ReceivedPacket>)> on_data;
     // Send buffer space became available after write() accepted less than
     // offered.
     std::function<void()> on_writable;
@@ -97,24 +114,17 @@ class NetStack
 
   private:
     friend class Flow;
-    struct Resolution;
-
-    void arm_timer(std::chrono::milliseconds delay);
+    void arm_timer();
     void tick();
-    void drain();
-    void try_resolve(std::shared_ptr<Resolution> state);
     void resolve_with_system(const std::string &host, std::function<void(std::string)> done);
 
     asio::io_context &io_;
     Engine::PacketSink sink_;
     asio::steady_timer timer_;
     std::unique_ptr<netif> netif_;
-    // Packets for the tunnel leave in small bursts. lwIP sends a whole
-    // congestion window back to back, which overflows the UDP receive buffer
-    // of a typical OpenVPN server and costs lwIP a retransmission timeout.
-    std::deque<std::vector<std::uint8_t>> output_;
-    asio::steady_timer pacer_;
-    bool drain_scheduled_ = false;
+    std::chrono::steady_clock::time_point timer_deadline_ = std::chrono::steady_clock::time_point::max();
+    std::unique_ptr<DnsResolver> resolver_;
+    std::unordered_set<Flow *> memory_stalled_;
     std::unordered_set<Flow *> flows_;
     TunnelConfig tunnel_;
     bool running_ = false;

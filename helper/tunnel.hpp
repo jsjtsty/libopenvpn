@@ -14,6 +14,7 @@
 #include <nlohmann/json.hpp>
 
 #include "libopenvpn.h"
+#include "async_log.hpp"
 
 namespace helper {
 
@@ -97,7 +98,7 @@ class Tunnel
     std::mutex log_mutex_;
     std::deque<std::pair<std::uint64_t, std::string>> log_lines_;
     std::uint64_t log_seq_ = 0;
-    std::ofstream log_file_;
+    AsyncLog log_file_;
 
     std::mutex listener_mutex_;
     std::map<int, Listener> listeners_;

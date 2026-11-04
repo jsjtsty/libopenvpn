@@ -45,6 +45,7 @@ class ProxyServer
     std::set<std::shared_ptr<ProxySession>> sessions_;
     std::uint16_t port_ = 0;
     bool running_ = false;
+    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };
 
 } // namespace nulproxy

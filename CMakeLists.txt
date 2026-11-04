@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(libopenvpn VERSION 0.1.0 LANGUAGES C CXX)
+project(libopenvpn VERSION 0.1.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -63,6 +63,7 @@ add_library(libopenvpn STATIC
     src/proxy_backend.cpp
     src/openvpn3/session.cpp
     src/proxy/engine.cpp
+    src/proxy/dns_resolver.cpp
     src/proxy/netstack.cpp
     src/proxy/proxy_server.cpp
     ${LWIP_SOURCES}
@@ -105,6 +106,7 @@ add_executable(nulopenconnect-helper
     helper/main.cpp
     helper/server.cpp
     helper/tunnel.cpp
+    helper/async_log.cpp
     helper/sysproxy.cpp
 )
 target_include_directories(nulopenconnect-helper SYSTEM PRIVATE ${LIBOPENVPN_DEPS_DIR}/include)
@@ -119,3 +121,14 @@ install(FILES include/libopenvpn.h DESTINATION include)
 
 add_executable(ovpn-smoke tests/smoke.c)
 target_link_libraries(ovpn-smoke PRIVATE libopenvpn)
+
+include(CTest)
+if (BUILD_TESTING)
+    add_executable(proxy-tests tests/proxy_tests.cpp helper/async_log.cpp)
+    target_include_directories(proxy-tests PRIVATE src helper)
+    target_include_directories(proxy-tests SYSTEM PRIVATE ${LIBOPENVPN_DEPS_DIR}/include)
+    target_compile_definitions(proxy-tests PRIVATE ASIO_STANDALONE)
+    target_link_libraries(proxy-tests PRIVATE libopenvpn)
+    add_test(NAME proxy COMMAND proxy-tests)
+    set_tests_properties(proxy PROPERTIES TIMEOUT 60)
+endif ()

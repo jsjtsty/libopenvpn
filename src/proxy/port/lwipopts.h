@@ -46,16 +46,20 @@
 #define MEMP_NUM_REASSDATA 32
 #define MEMP_NUM_FRAG_PBUF 64
 
-// Windows are fixed at build time. 1 MiB keeps a 100 ms path at about
-// 80 Mbit/s per connection.
+// Allow 1 Gbit/s downloads across a ~100 ms path. Storage is allocated only
+// for actual data, not reserved per connection. Socket-drain acknowledgments
+// preserve receive back-pressure even with the larger advertised window.
 #define TCP_MSS 1460
 #define LWIP_WND_SCALE 1
-#define TCP_RCV_SCALE 5
-#define TCP_WND (1024 * 1024)
-#define TCP_SND_BUF (1024 * 1024)
+#define TCP_RCV_SCALE 9
+#define TCP_WND (16 * 1024 * 1024)
+#define TCP_SND_BUF (4 * 1024 * 1024)
 #define TCP_SND_QUEUELEN ((4 * TCP_SND_BUF + (TCP_MSS - 1)) / TCP_MSS)
 #define TCP_SNDLOWAT (4 * TCP_MSS)
 #define TCP_QUEUE_OOSEQ 1
+// Bound retained out-of-order data independently from the large window.
+#define TCP_OOSEQ_MAX_BYTES (1024 * 1024)
+#define TCP_OOSEQ_MAX_PBUFS 1024
 #define LWIP_TCP_SACK_OUT 1
 #define TCP_OVERSIZE TCP_MSS
 #define TCP_SYNMAXRTX 5

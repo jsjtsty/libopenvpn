@@ -199,11 +199,7 @@ void Tunnel::unsubscribe(int token)
 
 void Tunnel::set_log_file(const std::string &path)
 {
-    std::lock_guard<std::mutex> lock(log_mutex_);
-    if (log_file_.is_open())
-        log_file_.close();
-    if (!path.empty())
-        log_file_.open(path, std::ios::app);
+    log_file_.set_path(path);
 }
 
 void Tunnel::on_event_thunk(void *context, const char *event_json)
@@ -297,9 +293,8 @@ void Tunnel::handle_log(const std::string &line)
         log_lines_.emplace_back(seq, line);
         while (log_lines_.size() > kMaxLogLines)
             log_lines_.pop_front();
-        if (log_file_.is_open())
-            log_file_ << line << '\n' << std::flush;
     }
+    log_file_.append(line);
     broadcast({{"type", "log"}, {"seq", seq}, {"line", line}});
 }
 

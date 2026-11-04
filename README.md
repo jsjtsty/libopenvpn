@@ -146,3 +146,8 @@ tests/e2e/proxy-test.sh
 
 AGPL-3.0, the same as OpenVPN 3 Core. See [LICENSE](LICENSE). The proxy mode links lwIP, which is
 BSD-3-Clause.
+
+## Proxy performance validation
+
+See [the data-path design, regression checks and comparison](docs/proxy-performance.md)
+for the proxy relay and DNS scheduler.

@@ -32,6 +32,11 @@ namespace {
 
 NetStack *g_stack = nullptr;
 bool g_lwip_initialized = false;
+// Across slow readers, cap payloads retained by the local socket relay.
+// Returning ERR_MEM leaves a refused pbuf with lwIP for a later retry; no
+// receive-window credit is returned until the socket consumes the data.
+std::size_t g_receive_bytes = 0;
+constexpr std::size_t kReceiveBudget = 64 * 1024 * 1024;
 
 err_t output_ip4(struct netif *, struct pbuf *p, const ip4_addr_t *)
 {
@@ -85,7 +90,10 @@ Flow::~Flow()
     release(true);
     // Handlers still queued in asio can outlive the stack.
     if (*stack_alive_)
+    {
         stack_.flows_.erase(this);
+        stack_.memory_stalled_.erase(this);
+    }
 }
 
 void Flow::connect(const std::string &ip, std::uint16_t port)
@@ -114,6 +122,7 @@ void Flow::connect(const std::string &ip, std::uint16_t port)
     tcp_err(pcb_, &Flow::err_cb);
     tcp_nagle_disable(pcb_);
     const err_t err = tcp_connect(pcb_, &address, port, &Flow::connected_cb);
+    stack_.arm_timer();
     if (err != ERR_OK)
     {
         release(true);
@@ -128,23 +137,25 @@ std::size_t Flow::write(const std::uint8_t *data, std::size_t size)
 {
     if (!pcb_ || size == 0)
         return 0;
-    const std::size_t room = tcp_sndbuf(pcb_);
-    const std::size_t count = std::min(size, room);
-    if (count == 0)
+    std::size_t taken = 0;
+    while (taken < size)
     {
-        write_stalled_ = true;
-        return 0;
+        const auto count = static_cast<std::uint16_t>(std::min<std::size_t>({size - taken, tcp_sndbuf(pcb_), 0xFFFF}));
+        if (count == 0)
+            break; // The next ACK wakes the writer.
+        if (tcp_write(pcb_, data + taken, count, TCP_WRITE_FLAG_COPY) != ERR_OK)
+        {
+            // A memory shortage may have no ACK to wake us. Only these
+            // flows need timer retries; do not scan every active TCP flow.
+            stack_.memory_stalled_.insert(this);
+            stack_.arm_timer();
+            break;
+        }
+        taken += count;
     }
-    if (tcp_write(pcb_, data, static_cast<std::uint16_t>(std::min<std::size_t>(count, 0xFFFF)), TCP_WRITE_FLAG_COPY) != ERR_OK)
-    {
-        // Out of segments or memory: try again from the stack's timer.
-        write_stalled_ = true;
-        return 0;
-    }
-    const std::size_t taken = std::min<std::size_t>(count, 0xFFFF);
+    write_stalled_ = taken < size;
+    // Submit the whole socket read before producing packets.
     tcp_output(pcb_);
-    if (taken < size)
-        write_stalled_ = true;
     return taken;
 }
 
@@ -180,6 +191,7 @@ void Flow::release(bool abort_connection)
         return;
     tcp_pcb *pcb = pcb_;
     pcb_ = nullptr;
+    stack_.memory_stalled_.erase(this);
     tcp_arg(pcb, nullptr);
     tcp_recv(pcb, nullptr);
     tcp_sent(pcb, nullptr);
@@ -229,17 +241,14 @@ err_t Flow::recv_cb(void *arg, tcp_pcb *, struct pbuf *p, err_t err)
         pbuf_free(p);
         return ERR_OK;
     }
-    std::string chunk(p->tot_len, '\0');
-    pbuf_copy_partial(p, chunk.data(), p->tot_len, 0);
-    pbuf_free(p);
+    if (g_receive_bytes + p->tot_len > kReceiveBudget)
+        return ERR_MEM;
+    auto packet = std::make_shared<ReceivedPacket>(p);
+    g_receive_bytes += packet->size();
     if (self->on_data)
-    {
-        self->on_data(std::move(chunk));
-    }
+        self->on_data(std::move(packet));
     else
-    {
-        self->ack(chunk.size());
-    }
+        self->ack(packet->size());
     return ERR_OK;
 }
 
@@ -249,6 +258,7 @@ err_t Flow::sent_cb(void *arg, tcp_pcb *, std::uint16_t)
     auto self = flow ? flow->weak_from_this().lock() : nullptr;
     if (self && self->write_stalled_)
     {
+        self->stack_.memory_stalled_.erase(self.get());
         self->write_stalled_ = false;
         if (self->on_writable)
             self->on_writable();
@@ -263,9 +273,27 @@ void Flow::err_cb(void *arg, err_t)
     if (!self)
         return;
     // lwIP has freed the pcb already.
+    self->stack_.memory_stalled_.erase(self.get());
     self->pcb_ = nullptr;
     if (self->on_error)
         self->on_error();
+}
+
+ReceivedPacket::~ReceivedPacket()
+{
+    g_receive_bytes -= packet_->tot_len;
+    pbuf_free(packet_);
+}
+
+std::size_t ReceivedPacket::size() const
+{
+    return packet_->tot_len;
+}
+
+void ReceivedPacket::append_buffers(std::vector<asio::const_buffer> &buffers) const
+{
+    for (const pbuf *part = packet_; part; part = part->next)
+        buffers.emplace_back(part->payload, part->len);
 }
 
 // NetStack --------------------------------------------------------------
@@ -273,8 +301,7 @@ void Flow::err_cb(void *arg, err_t)
 NetStack::NetStack(asio::io_context &io, Engine::PacketSink sink)
     : io_(io),
       sink_(std::move(sink)),
-      timer_(io),
-      pacer_(io)
+      timer_(io)
 {
     if (g_stack)
         throw std::runtime_error("only one proxy engine can run at a time");
@@ -335,18 +362,27 @@ void NetStack::configure(const TunnelConfig &tunnel)
     for (; index < DNS_MAX_SERVERS; ++index)
         dns_setserver(static_cast<std::uint8_t>(index), nullptr);
 
+    resolver_ = std::make_unique<DnsResolver>(io_, tunnel_);
     running_ = true;
-    arm_timer(std::chrono::milliseconds(TCP_TMR_INTERVAL / 2));
+    arm_timer();
 }
 
-void NetStack::arm_timer(std::chrono::milliseconds delay)
+void NetStack::arm_timer()
 {
     if (!running_)
         return;
-    timer_.expires_after(delay);
+    auto delay = std::min<std::uint32_t>(sys_timeouts_sleeptime(), memory_stalled_.empty() ? 250 : 25);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max<std::uint32_t>(delay, 1));
+    // Packets can introduce an earlier timeout, but must not continually
+    // cancel and postpone the timer under sustained traffic.
+    if (deadline >= timer_deadline_)
+        return;
+    timer_deadline_ = deadline;
+    timer_.expires_at(deadline);
     timer_.async_wait([this, alive = alive_](const std::error_code &error) {
         if (error || !*alive)
             return;
+        timer_deadline_ = std::chrono::steady_clock::time_point::max();
         tick();
     });
 }
@@ -357,25 +393,18 @@ void NetStack::tick()
         return;
     sys_check_timeouts();
 
-    // Flows whose writes hit a memory limit have no ACK to wake them.
     std::vector<std::shared_ptr<Flow>> stalled;
-    for (Flow *flow : flows_)
-    {
-        if (flow->write_stalled_)
-        {
-            if (auto self = flow->weak_from_this().lock())
-                stalled.push_back(std::move(self));
-        }
-    }
+    for (Flow *flow : memory_stalled_)
+        if (auto self = flow->weak_from_this().lock())
+            stalled.push_back(std::move(self));
+    memory_stalled_.clear();
     for (auto &flow : stalled)
     {
         flow->write_stalled_ = false;
         if (flow->on_writable)
             flow->on_writable();
     }
-
-    // lwIP's TCP timers need a fine clock while connections exist.
-    arm_timer(flows_.empty() ? std::chrono::milliseconds(250) : std::chrono::milliseconds(TCP_TMR_INTERVAL / 2));
+    arm_timer();
 }
 
 void NetStack::input(const std::uint8_t *data, std::size_t size)
@@ -388,6 +417,7 @@ void NetStack::input(const std::uint8_t *data, std::size_t size)
     pbuf_take(p, data, static_cast<std::uint16_t>(size));
     if (netif_->input(p, netif_.get()) != ERR_OK)
         pbuf_free(p);
+    arm_timer();
 }
 
 void NetStack::emit(struct pbuf *p)
@@ -409,107 +439,20 @@ std::shared_ptr<Flow> NetStack::create_flow()
 {
     std::shared_ptr<Flow> flow(new Flow(*this));
     flows_.insert(flow.get());
-    // Leave the idle timer rate.
-    arm_timer(std::chrono::milliseconds(TCP_TMR_INTERVAL / 2));
     return flow;
 }
-
-struct NetStack::Resolution
-{
-    std::string host;
-    std::vector<std::string> candidates;
-    std::size_t next = 0;
-    std::function<void(std::string)> done;
-};
 
 void NetStack::resolve(const std::string &host, std::function<void(std::string)> done)
 {
     ip_addr_t literal;
     if (parse_address(host, &literal))
-    {
         done(host);
-        return;
-    }
-    if (tunnel_.dns_servers.empty())
-    {
+    else if (tunnel_.dns_servers.empty())
         resolve_with_system(host, std::move(done));
-        return;
-    }
-    auto state = std::make_shared<Resolution>();
-    state->host = host;
-    state->done = std::move(done);
-    // Like a resolver with ndots:1, names without a dot try the search
-    // domains first.
-    const bool dotted = host.find('.') != std::string::npos;
-    if (!dotted)
-    {
-        for (const auto &domain : tunnel_.search_domains)
-            state->candidates.push_back(host + "." + domain);
-    }
-    state->candidates.push_back(host);
-    if (dotted)
-    {
-        for (const auto &domain : tunnel_.search_domains)
-            state->candidates.push_back(host + "." + domain);
-    }
-    try_resolve(std::move(state));
-}
-
-namespace {
-
-struct DnsRequest
-{
-    std::shared_ptr<bool> alive;
-    std::function<void(std::string)> done;
-};
-
-void dns_found(const char *, const ip_addr_t *address, void *arg)
-{
-    std::unique_ptr<DnsRequest> request(static_cast<DnsRequest *>(arg));
-    if (!*request->alive)
-        return;
-    char text[IPADDR_STRLEN_MAX] = {};
-    if (address)
-        ipaddr_ntoa_r(address, text, sizeof(text));
-    request->done(address ? text : "");
-}
-
-} // namespace
-
-void NetStack::try_resolve(std::shared_ptr<Resolution> state)
-{
-    if (state->next >= state->candidates.size())
-    {
-        state->done("");
-        return;
-    }
-    const std::string name = state->candidates[state->next++];
-    auto request = std::make_unique<DnsRequest>();
-    request->alive = alive_;
-    request->done = [this, state](std::string address) {
-        if (!address.empty())
-            state->done(address);
-        else
-            try_resolve(state);
-    };
-    DnsRequest *raw = request.get();
-
-    ip_addr_t address;
-    const std::uint8_t type = tunnel_.ip6.empty() ? LWIP_DNS_ADDRTYPE_IPV4 : LWIP_DNS_ADDRTYPE_IPV4_IPV6;
-    const err_t err = dns_gethostbyname_addrtype(name.c_str(), &address, &dns_found, raw, type);
-    if (err == ERR_INPROGRESS)
-    {
-        request.release();
-        return;
-    }
-    // Answered from the cache, or failed immediately; the callback never runs.
-    char text[IPADDR_STRLEN_MAX] = {};
-    if (err == ERR_OK)
-        ipaddr_ntoa_r(&address, text, sizeof(text));
-    auto done = std::move(request->done);
-    asio::post(io_, [done = std::move(done), result = std::string(err == ERR_OK ? text : "")]() mutable {
-        done(std::move(result));
-    });
+    else if (resolver_)
+        resolver_->resolve(host, std::move(done));
+    else
+        done("");
 }
 
 void NetStack::resolve_with_system(const std::string &host, std::function<void(std::string)> done)
@@ -547,8 +490,8 @@ void NetStack::shutdown()
     running_ = false;
     *alive_ = false;
     timer_.cancel();
-    pacer_.cancel();
-    output_.clear();
+    resolver_.reset();
+    memory_stalled_.clear();
 
     // Aborting calls back into the flows' owners.
     std::vector<std::shared_ptr<Flow>> flows;
