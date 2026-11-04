@@ -91,3 +91,30 @@ origins to leak into an existing stream. Connection pooling requires a full
 HTTP message/framing lifecycle and is not part of this data-path rewrite.
 HTTPS CONNECT and SOCKS streams already allow applications to reuse their
 connections and receive the new relay improvements.
+
+## 0.1.2: interactive TCP records
+
+A regression added after the 0.1.1 release exposed a delayed-ACK stall for
+short records. lwIP normally ACKs every other segment or waits for its fast
+TCP timer (50 ms in this build). A remote endpoint that waits for an ACK
+before its next small write can consequently incur repeated 50 ms stalls,
+even though bulk transfer throughput is good. Disabling Nagle on the proxy's
+outgoing TCP flow does not disable the remote endpoint's Nagle policy.
+
+Accepted receive records shorter than the effective MSS now request an
+immediate ACK, emitted by lwIP when packet input returns. Effective MSS
+accounts for negotiated TCP timestamps. Full-sized bulk records retain the
+normal ACK policy; returning receive-window credit still waits for the local
+socket to drain, preserving back-pressure.
+
+The new test sends 32 one-byte remote records, each gated on receipt of the
+previous record's ACK. Version 0.1.1 took 1.577 s and failed the deterministic
+check that short records are acknowledged without the timer. The fix passes
+that check for both SOCKS5 and HTTP CONNECT; the Release test takes roughly
+0.011 s including handshake/teardown. The suite also checks that bulk records
+are not all immediately acknowledged. Existing payload, slow-reader, DNS,
+destruction and sanitizer checks continue to pass.
+
+This reproduces an implementation-level latency issue, not the user's actual
+SSH session. Verification against that SSH server is still needed to establish
+whether it fully explains the reported input lag.

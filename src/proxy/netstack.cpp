@@ -220,7 +220,7 @@ err_t Flow::connected_cb(void *arg, tcp_pcb *, err_t err)
     return ERR_OK;
 }
 
-err_t Flow::recv_cb(void *arg, tcp_pcb *, struct pbuf *p, err_t err)
+err_t Flow::recv_cb(void *arg, tcp_pcb *pcb, struct pbuf *p, err_t err)
 {
     auto *flow = static_cast<Flow *>(arg);
     auto self = flow ? flow->weak_from_this().lock() : nullptr;
@@ -243,6 +243,13 @@ err_t Flow::recv_cb(void *arg, tcp_pcb *, struct pbuf *p, err_t err)
     }
     if (g_receive_bytes + p->tot_len > kReceiveBudget)
         return ERR_MEM;
+    // A short segment can be an interactive record. Waiting for the delayed
+    // ACK timer can stall the peer's next small write even after its data has
+    // reached the local socket. Let tcp_input flush this ACK on return.
+    // tcp_mss accounts for negotiated timestamps; full-sized bulk packets
+    // keep lwIP's normal ACK policy. Window credit still waits for ack().
+    if (p->tot_len < tcp_mss(pcb))
+        tcp_ack_now(pcb);
     auto packet = std::make_shared<ReceivedPacket>(p);
     g_receive_bytes += packet->size();
     if (self->on_data)

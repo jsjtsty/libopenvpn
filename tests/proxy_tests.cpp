@@ -94,12 +94,14 @@ std::uint16_t checksum(const std::uint8_t *p, std::size_t size, std::uint32_t su
 class Peer
 {
   public:
-    Peer(asio::io_context &io, std::size_t download, std::chrono::milliseconds delay)
-        : io(io), download(download), delay(delay) {}
+    Peer(asio::io_context &io, std::size_t download, std::chrono::milliseconds delay, bool ack_gated = false)
+        : io(io), download(download), delay(delay), ack_gated(ack_gated) {}
     nulproxy::Engine *engine = nullptr;
     std::size_t received = 0;
     std::uint32_t advertised_window = 0;
     bool reset = false;
+    std::size_t delayed_small_acks = 0;
+    std::size_t full_packets = 0, immediate_full_acks = 0;
     void input(const std::uint8_t *data, std::size_t size)
     {
         if (delay.count() == 0)
@@ -171,7 +173,16 @@ class Peer
         const std::uint32_t pseudo = 0x0A00 + 1 + 0x0A00 + 2 + 6 + tcp_length;
         put16(tcp+16, checksum(tcp, tcp_length, pseudo));
         if (delay.count() == 0)
-            asio::post(io, [this, packet] { engine->input(packet->data(), packet->size()); });
+            asio::post(io, [this, packet, seq, bytes = payload.size()] {
+                engine->input(packet->data(), packet->size());
+                if (ack_gated && bytes && acked < seq + bytes)
+                    ++delayed_small_acks;
+                if (bytes == 1460)
+                {
+                    ++full_packets;
+                    if (acked >= seq + bytes) ++immediate_full_acks;
+                }
+            });
         else
         {
             auto timer = std::make_shared<asio::steady_timer>(io, delay);
@@ -189,8 +200,8 @@ class Peer
             for (int burst = 0; burst < 64 && sent < download; ++burst)
             {
                 const auto outstanding = next - acked;
-                if (advertised_window <= outstanding) break;
-                const auto count = std::min<std::size_t>({1460, download-sent, advertised_window-outstanding});
+                if (advertised_window <= outstanding || (ack_gated && outstanding)) break;
+                const auto count = std::min<std::size_t>({ack_gated ? 1u : 1460u, download-sent, advertised_window-outstanding});
                 std::vector<std::uint8_t> payload(count);
                 for (std::size_t i = 0; i < count; ++i) payload[i] = (sent+i) % 251;
                 reply(next, expected, 0x18, payload);
@@ -208,13 +219,14 @@ class Peer
     std::uint16_t client_port = 0, server_port = 0;
     std::uint32_t expected = 0, next = 0, acked = 0;
     int scale = 0;
+    bool ack_gated;
     bool started = false, pumping = false, eof = false, fin = false;
 };
 
-void transfer_test(bool http, std::size_t upload, std::size_t download, bool slow, std::chrono::milliseconds delay = 0ms)
+void transfer_test(bool http, std::size_t upload, std::size_t download, bool slow, std::chrono::milliseconds delay = 0ms, bool ack_gated = false)
 {
     asio::io_context io;
-    Peer peer(io, download, delay);
+    Peer peer(io, download, delay, ack_gated);
     nulproxy::Engine engine(io, [&](const auto *data, auto size) { peer.input(data, size); }); peer.engine = &engine;
     nulproxy::TunnelConfig tunnel; tunnel.ip4 = "10.0.0.2"; tunnel.prefix4 = 24;
     nulproxy::ProxyOptions proxy; proxy.port = 0;
@@ -294,7 +306,15 @@ void transfer_test(bool http, std::size_t upload, std::size_t download, bool slo
     CHECK(peer.received == upload);
     const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
     std::cout << "ok " << (http ? "HTTP CONNECT" : "SOCKS5") << ": upload=" << upload << " download=" << download
-              << (slow ? " slow-reader" : "") << " simulated_RTT=" << delay.count()*2 << "ms elapsed=" << seconds << "s\n";
+              << (slow ? " slow-reader" : "") << " simulated_RTT=" << delay.count()*2 << "ms elapsed=" << seconds << "s" << (ack_gated ? " ACK-gated-small-writes" : "") << std::endl;
+    if (ack_gated) CHECK(peer.delayed_small_acks == 0);
+    if (!ack_gated && download >= 4*1024*1024 && delay == 0ms)
+    {
+        CHECK(peer.full_packets > 0);
+        // Immediate ACKs for interactive records must not turn every
+        // full-sized bulk segment into a separate upstream ACK packet.
+        CHECK(peer.immediate_full_acks * 4 < peer.full_packets * 3);
+    }
 }
 
 #ifndef NUL_PROXY_TRANSFER_ONLY
@@ -384,6 +404,10 @@ int main()
 #ifndef NUL_PROXY_TRANSFER_ONLY
         dns_tests(); wire_dns_test(); log_tests(); destruction_test();
 #endif
+        // A peer waiting for the previous tiny write's ACK reproduces the
+        // Nagle/delayed-ACK interaction hidden by bulk throughput tests.
+        transfer_test(false, 1, 32, false, 0ms, true);
+        transfer_test(true, 1, 32, false, 0ms, true);
         transfer_test(false, 4*1024*1024, 32*1024*1024, false);
         transfer_test(true, 512*1024, 4*1024*1024, true);
         transfer_test(false, 1024, 0, false);
