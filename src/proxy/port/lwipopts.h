@@ -87,4 +87,10 @@
 
 #define LWIP_NOASSERT 1
 #define LWIP_DEBUG 0
+#ifdef __APPLE__
 #define LWIP_RAND() ((u32_t) arc4random())
+#else
+#include <stdint.h>
+uint32_t nulproxy_rand32(void);
+#define LWIP_RAND() nulproxy_rand32()
+#endif

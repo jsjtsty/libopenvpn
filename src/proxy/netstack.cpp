@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <chrono>
 #include <deque>
+#ifndef __APPLE__
+#include <random>
+#endif
 #include <stdexcept>
 #include <vector>
 
@@ -25,6 +28,14 @@ extern "C" std::uint32_t sys_now(void)
     using namespace std::chrono;
     return static_cast<std::uint32_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
 }
+
+#ifndef __APPLE__
+extern "C" std::uint32_t nulproxy_rand32(void)
+{
+    thread_local std::mt19937 rng{std::random_device{}()};
+    return rng();
+}
+#endif
 
 namespace nulproxy {
 

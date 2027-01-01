@@ -5,23 +5,23 @@ project(libopenvpn VERSION 0.1.2 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-if (NOT CMAKE_OSX_DEPLOYMENT_TARGET)
-    set(CMAKE_OSX_DEPLOYMENT_TARGET 14.0 CACHE STRING "Minimum macOS version" FORCE)
-endif ()
-
-if (NOT APPLE)
-    message(FATAL_ERROR "libopenvpn currently targets macOS only")
-endif ()
-
-# One architecture per build tree; scripts/build.sh combines them with lipo.
-if (CMAKE_OSX_ARCHITECTURES)
-    list(LENGTH CMAKE_OSX_ARCHITECTURES arch_count)
-    if (arch_count GREATER 1)
-        message(FATAL_ERROR "Build one architecture at a time; use scripts/build.sh for universal binaries")
+if (APPLE)
+    if (NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+        set(CMAKE_OSX_DEPLOYMENT_TARGET 14.0 CACHE STRING "Minimum macOS version" FORCE)
     endif ()
-    set(LIBOPENVPN_ARCH ${CMAKE_OSX_ARCHITECTURES})
+
+    # One architecture per build tree; scripts/build.sh combines them with lipo.
+    if (CMAKE_OSX_ARCHITECTURES)
+        list(LENGTH CMAKE_OSX_ARCHITECTURES arch_count)
+        if (arch_count GREATER 1)
+            message(FATAL_ERROR "Build one architecture at a time; use scripts/build.sh for universal binaries")
+        endif ()
+        set(LIBOPENVPN_ARCH ${CMAKE_OSX_ARCHITECTURES})
+    else ()
+        set(LIBOPENVPN_ARCH ${CMAKE_HOST_SYSTEM_PROCESSOR})
+    endif ()
 else ()
-    set(LIBOPENVPN_ARCH ${CMAKE_HOST_SYSTEM_PROCESSOR})
+    set(LIBOPENVPN_ARCH ${CMAKE_SYSTEM_PROCESSOR})
 endif ()
 
 set(OPENVPN3_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/openvpn3)
@@ -35,11 +35,23 @@ if (NOT EXISTS ${LIBOPENVPN_DEPS_DIR}/lib/libssl.a)
     message(FATAL_ERROR "Dependencies missing in ${LIBOPENVPN_DEPS_DIR}; run: scripts/build-deps.sh --arch ${LIBOPENVPN_ARCH}")
 endif ()
 
-find_library(CORE_FOUNDATION CoreFoundation REQUIRED)
-find_library(CORE_SERVICES CoreServices REQUIRED)
-find_library(IOKIT IOKit REQUIRED)
-find_library(SYSTEM_CONFIGURATION SystemConfiguration REQUIRED)
-find_library(SECURITY Security REQUIRED)
+if (APPLE)
+    find_library(CORE_FOUNDATION CoreFoundation REQUIRED)
+    find_library(CORE_SERVICES CoreServices REQUIRED)
+    find_library(IOKIT IOKit REQUIRED)
+    find_library(SYSTEM_CONFIGURATION SystemConfiguration REQUIRED)
+    find_library(SECURITY Security REQUIRED)
+    set(LIBOPENVPN_PLATFORM_LIBS
+        ${CORE_FOUNDATION}
+        ${CORE_SERVICES}
+        ${IOKIT}
+        ${SYSTEM_CONFIGURATION}
+        ${SECURITY}
+    )
+else ()
+    find_package(Threads REQUIRED)
+    set(LIBOPENVPN_PLATFORM_LIBS Threads::Threads ${CMAKE_DL_LIBS})
+endif ()
 
 # lwIP, staged by scripts/build-deps.sh, is the IP stack of the proxy mode.
 set(LWIP_SRC ${LIBOPENVPN_DEPS_DIR}/lwip/src)
@@ -95,28 +107,28 @@ target_link_libraries(libopenvpn PUBLIC
     ${LIBOPENVPN_DEPS_DIR}/lib/libssl.a
     ${LIBOPENVPN_DEPS_DIR}/lib/libcrypto.a
     ${LIBOPENVPN_DEPS_DIR}/lib/liblz4.a
-    ${CORE_FOUNDATION}
-    ${CORE_SERVICES}
-    ${IOKIT}
-    ${SYSTEM_CONFIGURATION}
-    ${SECURITY}
+    ${LIBOPENVPN_PLATFORM_LIBS}
 )
 
-add_executable(nulopenconnect-helper
-    helper/main.cpp
-    helper/server.cpp
-    helper/tunnel.cpp
-    helper/async_log.cpp
-    helper/sysproxy.cpp
-)
-target_include_directories(nulopenconnect-helper SYSTEM PRIVATE ${LIBOPENVPN_DEPS_DIR}/include)
-target_compile_definitions(nulopenconnect-helper PRIVATE
-    HELPER_VERSION="${PROJECT_VERSION}"
-)
-target_compile_options(nulopenconnect-helper PRIVATE -Wall -Wextra)
-target_link_libraries(nulopenconnect-helper PRIVATE libopenvpn)
+if (APPLE)
+    add_executable(nulopenconnect-helper
+        helper/main.cpp
+        helper/server.cpp
+        helper/tunnel.cpp
+        helper/async_log.cpp
+        helper/sysproxy.cpp
+    )
+    target_include_directories(nulopenconnect-helper SYSTEM PRIVATE ${LIBOPENVPN_DEPS_DIR}/include)
+    target_compile_definitions(nulopenconnect-helper PRIVATE
+        HELPER_VERSION="${PROJECT_VERSION}"
+    )
+    target_compile_options(nulopenconnect-helper PRIVATE -Wall -Wextra)
+    target_link_libraries(nulopenconnect-helper PRIVATE libopenvpn)
 
-install(TARGETS libopenvpn nulopenconnect-helper)
+    install(TARGETS libopenvpn nulopenconnect-helper)
+else ()
+    install(TARGETS libopenvpn)
+endif ()
 install(FILES include/libopenvpn.h DESTINATION include)
 
 add_executable(ovpn-smoke tests/smoke.c)

@@ -22,6 +22,7 @@ EOF
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 OPENVPN3_DIR="$PROJECT_DIR/third_party/openvpn3"
+OS="$(uname -s)"
 ARCH="$(uname -m)"
 
 while [[ $# -gt 0 ]]; do
@@ -42,10 +43,40 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-case "$ARCH" in
-  arm64) OPENSSL_TARGET=darwin64-arm64-cc ;;
-  x86_64) OPENSSL_TARGET=darwin64-x86_64-cc ;;
-  *) echo "Unsupported architecture: $ARCH" >&2; exit 2 ;;
+sha256_of() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | cut -d ' ' -f 1
+  else
+    sha256sum "$1" | cut -d ' ' -f 1
+  fi
+}
+
+case "$OS" in
+  Darwin)
+    case "$ARCH" in
+      arm64) OPENSSL_TARGET=darwin64-arm64-cc ;;
+      x86_64) OPENSSL_TARGET=darwin64-x86_64-cc ;;
+      *) echo "Unsupported macOS architecture: $ARCH" >&2; exit 2 ;;
+    esac
+    export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+    JOBS="${JOBS:-$(sysctl -n hw.ncpu)}"
+    ARCH_CFLAGS="-arch $ARCH -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET -O2"
+    OPENSSL_EXTRA_FLAGS=("-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET")
+    ;;
+  Linux)
+    case "$ARCH" in
+      x86_64) OPENSSL_TARGET=linux-x86_64 ;;
+      aarch64|arm64) ARCH=aarch64; OPENSSL_TARGET=linux-aarch64 ;;
+      *) echo "Unsupported Linux architecture: $ARCH" >&2; exit 2 ;;
+    esac
+    JOBS="${JOBS:-$(nproc)}"
+    ARCH_CFLAGS="-O2 -fPIC"
+    OPENSSL_EXTRA_FLAGS=("-fPIC")
+    ;;
+  *)
+    echo "Unsupported OS: $OS" >&2
+    exit 2
+    ;;
 esac
 
 ASIO_VERSION=asio-1-24-0
@@ -59,27 +90,24 @@ JSON_SHA256=aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63
 LWIP_VERSION=2.2.0
 LWIP_SHA256=631bead5344605141ab5367dc7913eb81671469d5467c40cdb29701313855afe
 
-export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
-JOBS="${JOBS:-$(sysctl -n hw.ncpu)}"
 DEPS_ROOT="${LIBOPENVPN_DEPS_DIR:-$PROJECT_DIR/build/deps}"
 DOWNLOAD_DIR="${LIBOPENVPN_DOWNLOAD_DIR:-$PROJECT_DIR/build/downloads}"
 PREFIX="$DEPS_ROOT/$ARCH"
 WORK_DIR="$DEPS_ROOT/src-$ARCH"
-ARCH_CFLAGS="-arch $ARCH -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET -O2"
 
 mkdir -p "$DOWNLOAD_DIR" "$PREFIX/include" "$PREFIX/lib" "$WORK_DIR"
 
 fetch() {
   local url="$1" file="$2" sha="$3"
   local path="$DOWNLOAD_DIR/$file"
-  if [[ ! -f "$path" ]] || [[ "$(shasum -a 256 "$path" | cut -d ' ' -f 1)" != "$sha" ]]; then
+  if [[ ! -f "$path" ]] || [[ "$(sha256_of "$path")" != "$sha" ]]; then
     echo "==> Downloading $file"
     rm -f "$path"
     curl -fL --retry 3 -o "$path.part" "$url"
     mv "$path.part" "$path"
   fi
   local actual
-  actual="$(shasum -a 256 "$path" | cut -d ' ' -f 1)"
+  actual="$(sha256_of "$path")"
   if [[ "$actual" != "$sha" ]]; then
     echo "Checksum mismatch for $file: got $actual, expected $sha" >&2
     exit 1
@@ -131,7 +159,7 @@ build_openssl() {
     ./Configure "$OPENSSL_TARGET" \
       --prefix="$PREFIX" --libdir=lib \
       no-shared no-tests no-docs no-apps no-module no-legacy \
-      -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" >/dev/null
+      "${OPENSSL_EXTRA_FLAGS[@]}" >/dev/null
     make -j"$JOBS" build_libs >/dev/null
     make install_dev >/dev/null
   )
@@ -150,7 +178,7 @@ install_json() {
 # lwIP is compiled by CMake together with the proxy engine, so only its
 # sources are staged here, with the patches in patches/lwip applied.
 install_lwip() {
-  local stamp="$PREFIX/.lwip-$LWIP_VERSION-$(cat "$PROJECT_DIR"/patches/lwip/*.patch | shasum -a 256 | cut -c 1-12)"
+  local stamp="$PREFIX/.lwip-$LWIP_VERSION-$(cat "$PROJECT_DIR"/patches/lwip/*.patch | { command -v shasum >/dev/null 2>&1 && shasum -a 256 || sha256sum; } | cut -c 1-12)"
   [[ -f "$stamp" ]] && return
   fetch "https://github.com/lwip-tcpip/lwip/archive/refs/tags/STABLE-${LWIP_VERSION//./_}_RELEASE.tar.gz" "lwip-$LWIP_VERSION.tar.gz" "$LWIP_SHA256"
   unpack "lwip-$LWIP_VERSION.tar.gz" "lwip-STABLE-${LWIP_VERSION//./_}_RELEASE"

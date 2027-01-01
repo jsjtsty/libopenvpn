@@ -144,7 +144,9 @@ tests/e2e/proxy-test.sh
 
 ## License
 
-AGPL-3.0, the same as OpenVPN 3 Core. See [LICENSE](LICENSE). The proxy mode links lwIP, which is
+The independently developed portions are proprietary; see [LICENSE](LICENSE). The files in
+[`src/openvpn3`](src/openvpn3/README.md) and OpenVPN 3 Core are used under MPL-2.0.
+Third-party components retain their own licenses. The proxy mode links lwIP, which is
 BSD-3-Clause.
 
 ## Proxy performance validation

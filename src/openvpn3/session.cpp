@@ -15,8 +15,10 @@
 #define OPENVPN_EXTERNAL_TUN_FACTORY
 #include <client/ovpncli.cpp>
 
+#ifdef __APPLE__
 #include <openvpn/apple/maclife.hpp>
 #include <openvpn/tun/mac/client/tuncli.hpp>
+#endif
 
 #include <mutex>
 #include <string>
@@ -154,6 +156,7 @@ struct Session::Impl final : private StopHolder, public api::OpenVPNClient
             return config;
         }
 
+#ifdef __APPLE__
         // Same setup as the core's own macOS branch.
         openvpn::TunMac::ClientConfig::Ptr config = openvpn::TunMac::ClientConfig::new_obj();
         config->tun_prop = conf.tun_prop;
@@ -167,6 +170,10 @@ struct Session::Impl final : private StopHolder, public api::OpenVPNClient
             config->tun_prop.remote_bypass = true;
         }
         return new openvpn3::DelegatingFactory(config);
+#else
+        (void)conf;
+        return nullptr;
+#endif
     }
 
     void request_stop()
@@ -258,10 +265,12 @@ struct Session::Impl final : private StopHolder, public api::OpenVPNClient
 
     void start_lifecycle()
     {
+#ifdef __APPLE__
         if (lifecycle_)
             return;
         lifecycle_.reset(new openvpn::MacLifeCycle);
         lifecycle_->start(&lifecycle_bridge_);
+#endif
     }
 
     SessionObserver &observer_;
