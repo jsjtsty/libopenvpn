@@ -387,11 +387,13 @@ void log_tests()
         log.set_path(""); // Must drain the queue before returning.
         log.append("must not appear");
     }
-    std::ifstream input(path);
-    std::string line;
-    int count = 0;
-    while (std::getline(input, line)) { CHECK(line == "line " + std::to_string(count)); ++count; }
-    CHECK(count == 1000);
+    {
+        std::ifstream input(path);
+        std::string line;
+        int count = 0;
+        while (std::getline(input, line)) { CHECK(line == "line " + std::to_string(count)); ++count; }
+        CHECK(count == 1000);
+    }
     std::filesystem::remove(path);
     std::cout << "ok file logging: ordering, drain on disable, disabled state\n";
 }

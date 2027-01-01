@@ -18,6 +18,8 @@
 #ifdef __APPLE__
 #include <openvpn/apple/maclife.hpp>
 #include <openvpn/tun/mac/client/tuncli.hpp>
+#elif defined(_WIN32)
+#include <openvpn/tun/win/client/tuncli.hpp>
 #endif
 
 #include <mutex>
@@ -167,6 +169,19 @@ struct Session::Impl final : private StopHolder, public api::OpenVPNClient
         {
             config->tun_persist.reset(new openvpn::TunMac::TunPersist(true, openvpn::TunWrapObjRetain::NO_RETAIN, nullptr));
             // The remote list is what makes remote_bypass work.
+            config->tun_prop.remote_bypass = true;
+        }
+        return new openvpn3::DelegatingFactory(config);
+#elif defined(_WIN32)
+        openvpn::TunWin::ClientConfig::Ptr config = openvpn::TunWin::ClientConfig::new_obj();
+        config->tun_prop = conf.tun_prop;
+        config->frame = conf.frame;
+        config->stats = conf.stats;
+        config->stop = conf.stop;
+        config->tun_type = openvpn::TunWin::Wintun;
+        if (conf.tun_persist)
+        {
+            config->tun_persist.reset(new openvpn::TunWin::TunPersist(true, openvpn::TunWrapObjRetain::NO_RETAIN, nullptr));
             config->tun_prop.remote_bypass = true;
         }
         return new openvpn3::DelegatingFactory(config);

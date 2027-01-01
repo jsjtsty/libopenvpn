@@ -6,11 +6,16 @@
 // session gets through TLS, authentication and the server push, then fails
 // creating the utun interface (TUN_IFACE_CREATE / TUN_SETUP_FAILED).
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <pthread.h>
+#include <unistd.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "libopenvpn.h"
 
@@ -28,6 +33,16 @@ static void on_log(void *context, const char *line)
         fprintf(stderr, "log   %s\n", line);
 }
 
+#ifdef _WIN32
+static DWORD WINAPI stop_later(LPVOID argument)
+{
+    void **values = (void **)argument;
+    Sleep((DWORD)(intptr_t)values[1] * 1000);
+    printf("stopping\n");
+    ovpn_session_stop((ovpn_session *)values[0]);
+    return 0;
+}
+#else
 static void *stop_later(void *argument)
 {
     void **values = argument;
@@ -36,6 +51,7 @@ static void *stop_later(void *argument)
     ovpn_session_stop(values[0]);
     return NULL;
 }
+#endif
 
 static char *json_escape(const char *text)
 {
@@ -105,10 +121,17 @@ int main(int argc, char **argv)
         return 1;
     }
 
+#ifdef _WIN32
+    HANDLE stopper = NULL;
+    void *stop_arguments[2] = {session, (void *)(intptr_t)(argc > 4 ? atoi(argv[4]) : 0)};
+    if (argc > 4)
+        stopper = CreateThread(NULL, 0, stop_later, stop_arguments, 0, NULL);
+#else
     pthread_t stopper;
     void *stop_arguments[2] = {session, (void *)(long)(argc > 4 ? atoi(argv[4]) : 0)};
     if (argc > 4)
         pthread_create(&stopper, NULL, stop_later, stop_arguments);
+#endif
 
     char *result = ovpn_session_run(session);
     printf("run   %s\n", result);
@@ -118,8 +141,16 @@ int main(int argc, char **argv)
     printf("stats %s\n", stats);
     ovpn_string_free(stats);
 
+#ifdef _WIN32
+    if (stopper)
+    {
+        WaitForSingleObject(stopper, INFINITE);
+        CloseHandle(stopper);
+    }
+#else
     if (argc > 4)
         pthread_join(stopper, NULL);
+#endif
     ovpn_session_destroy(session);
     ovpn_string_free(merged);
     free(config);
